@@ -50,8 +50,6 @@ const SECTION_NAMES = {
   planner: "Calendário",
   habitos: "Hábitos",
   financas: "Finanças",
-  metas: "Metas",
-  diario: "Diário",
   ajustes: "Dados e ajustes",
 };
 const ICONS = {
@@ -74,8 +72,6 @@ const ICONS = {
   trash: '<path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6"/>',
   flag: '<path d="M5 21V5m0 0c5-4 9 4 14 0v10c-5 4-9-4-14 0"/>',
   arrow: '<path d="M5 12h14m-7-7 7 7-7 7"/>',
-  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/>',
-  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/>',
   circle: '<circle cx="12" cy="12" r="9"/>',
   close: '<path d="m18 6-12 12M6 6l12 12"/>',
   heart: '<path d="M20.8 8.6c0 4.5-8.8 10-8.8 10s-8.8-5.5-8.8-10A4.6 4.6 0 0 1 12 6a4.6 4.6 0 0 1 8.8 2.6z"/>',
@@ -104,7 +100,6 @@ let selectedMood = "🙂";
 let lastSavedJSON = null;
 let pendingRecurringSchedule = null;
 let pendingPlannerSchedule = null;
-let pendingImportData = null;
 let stateRepository;
 let plannerIndicatorInterval = null;
 
@@ -341,8 +336,6 @@ function render() {
     planner: renderPlanner,
     habitos: renderHabits,
     financas: renderFinances,
-    metas: renderGoals,
-    diario: renderJournal,
     ajustes: renderSettings,
   };
   content.innerHTML = (renderers[activeSection] ?? renderHome)();
@@ -1606,7 +1599,6 @@ function renderSettings() {
     ${pageHeading("VOCÊ NO CONTROLE", "Dados e ajustes", "Gerencie os dados, categorias e preferências da sua conta.", "")}
     <div class="settings-grid">
       <section class="settings-card"><h2>Sincronização</h2><div class="storage-indicator" data-sync-status="${syncStatus}" role="status" aria-live="polite"><span aria-hidden="true"></span><span data-sync-message>${SYNC_STATUS_MESSAGES[syncStatus]}</span></div></section>
-      <section class="settings-card"><h2>Cópia de segurança</h2><p>Baixe seus dados ou restaure uma cópia neste espaço. Restaurar substitui os dados atuais da sua conta.</p><div class="settings-actions"><button class="button button-primary" data-action="export">${icon("download")} Baixar cópia de segurança</button><button class="button button-secondary" data-action="import">${icon("upload")} Restaurar cópia</button></div></section>
       <section class="settings-card finance-category-settings"><h2>Categorias financeiras</h2><p>Escolha uma sugestão ao registrar movimentações ou crie categorias personalizadas para entradas e despesas.</p><div class="finance-category-settings-grid">${renderFinanceCategorySettings("income", "Categorias de entrada")}${renderFinanceCategorySettings("expense", "Categorias de despesa")}</div></section>
       <section class="settings-card"><h2>Preferências de aparência</h2><p>Escolha uma aparência confortável para o seu dia a dia. A preferência fica salva na sua conta.</p><div class="settings-actions"><button class="button button-secondary" data-action="theme">${icon(state.theme === "dark" ? "sun" : "moon")} Usar tema ${state.theme === "dark" ? "claro" : "escuro"}</button></div></section>
       <section class="settings-card"><h2>Recomeçar do zero</h2><p>Isso remove todos os registros e configurações salvos na sua conta. Esta ação não pode ser desfeita.</p><div class="settings-actions"><button class="button button-danger" data-action="reset">Apagar todos os meus dados</button></div></section>
@@ -2261,177 +2253,6 @@ function toggleHabit(id) {
   render();
 }
 
-function exportData() {
-  const blob = new Blob([JSON.stringify({ ...state, exportedAt: new Date().toISOString() }, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = `meu-ritmo-backup-${TODAY}.json`;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  notify("Cópia de segurança baixada.");
-}
-
-function normalizeImportedData(parsed) {
-  const collectionNames = ["tasks", "habits", "transactions", "goals", "entries"];
-  if (!parsed || collectionNames.some((key) => !Array.isArray(parsed[key]))) {
-    throw new Error("O arquivo não parece ser uma cópia de segurança válida do Meu ritmo.");
-  }
-  if (parsed.appointments !== undefined && !Array.isArray(parsed.appointments)) {
-    throw new Error("A seção de compromissos da cópia é inválida.");
-  }
-  if (parsed.accounts !== undefined && !Array.isArray(parsed.accounts)) {
-    throw new Error("A seção de contas da cópia é inválida.");
-  }
-  const validItems = (key, requiredFields) => parsed[key].map((item) => {
-    if (!item || typeof item !== "object" || requiredFields.some((field) => typeof item[field] !== "string" || !item[field])) {
-      throw new Error(`Há um registro inválido na seção ${key}.`);
-    }
-    return item;
-  });
-  const accounts = normalizeFinanceAccounts(parsed.accounts === undefined ? [] : validItems("accounts", ["id", "name"]));
-  const accountIds = new Set(accounts.map((account) => account.id));
-  const transactions = validItems("transactions", ["id", "title"]).map((item) => {
-    const amount = Number(item.amount);
-    if (!Number.isFinite(amount) || amount < 0 || !["income", "expense"].includes(item.type)) {
-      throw new Error("Há uma movimentação inválida na cópia.");
-    }
-    const date = item.date || "";
-    if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("Há uma data inválida em uma movimentação da cópia.");
-    const recurrence = normalizeFinanceRecurrence(item.recurrence, date);
-    if (item.recurrence && !recurrence) throw new Error("Há uma recorrência inválida em uma movimentação da cópia.");
-    return normalizeFinanceTransaction({
-      ...item,
-      amount,
-      date,
-      category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "Geral",
-      accountId: accountIds.has(item.accountId) ? item.accountId : accounts[0].id,
-      paid: Boolean(item.paid),
-      ...(recurrence ? { recurrence } : {}),
-    });
-  });
-  const tasks = validItems("tasks", ["id", "title"]).map((item) => {
-    const task = { ...item, date: item.date || "" };
-    const endDate = typeof task.endDate === "string" && task.endDate ? task.endDate : task.date;
-    if (task.date && !/^\d{4}-\d{2}-\d{2}$/.test(task.date)) throw new Error("Há uma data de início inválida em uma tarefa da cópia.");
-    if (endDate && (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || !task.date || endDate < task.date)) {
-      throw new Error("Há uma data de fim inválida em uma tarefa da cópia.");
-    }
-    if (task.time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.time)) throw new Error("Há um horário inválido em uma tarefa da cópia.");
-    if (task.endTime && (!task.time || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.endTime))) {
-      throw new Error("Há um horário de fim inválido em uma tarefa da cópia.");
-    }
-    if (task.endTime && task.time && task.endTime <= task.time && task.date && endDate <= task.date && !task.recurrence) {
-      throw new Error("O horário de fim de uma tarefa precisa ser posterior ao início.");
-    }
-    return normalizeTask({ ...task, endDate });
-  });
-  const appointments = (parsed.appointments ?? []).map((item) => {
-    if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id
-      || typeof item.title !== "string" || !item.title
-      || typeof item.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.date)) {
-      throw new Error("Há um compromisso inválido na cópia.");
-    }
-    const time = typeof item.time === "string" ? item.time : "";
-    const endTime = typeof item.endTime === "string" ? item.endTime : "";
-    if ((time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
-      || (endTime && (!time || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime) || endTime <= time))) {
-      throw new Error("Há um horário inválido em um compromisso da cópia.");
-    }
-    return {
-      id: item.id,
-      title: capitalizeTaskTitle(item.title),
-      description: typeof item.description === "string" ? item.description : "",
-      date: item.date,
-      time,
-      endTime,
-    };
-  });
-  return {
-    tasks,
-    appointments,
-    habits: validItems("habits", ["id", "title"]).map((item) => ({
-      ...item,
-      title: capitalizeTaskTitle(item.title),
-      emoji: item.emoji || "✦",
-      days: Array.isArray(item.days) ? item.days.filter((day) => typeof day === "string") : [],
-    })),
-    transactions,
-    accounts,
-    financeCategories: normalizeFinanceCategories(parsed.financeCategories, transactions),
-    goals: validItems("goals", ["id", "title"]).map((item) => {
-      const current = Number(item.current);
-      const target = Number(item.target);
-      if (!Number.isFinite(current) || !Number.isFinite(target) || current < 0 || target <= 0) {
-        throw new Error("Há uma meta inválida na cópia.");
-      }
-      if (item.deadline && (typeof item.deadline !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.deadline))) {
-        throw new Error("Há uma data inválida em uma meta da cópia.");
-      }
-      return { ...item, current, target, deadline: item.deadline || "" };
-    }),
-    entries: validItems("entries", ["id", "content"]).map((item) => ({
-      ...item,
-      date: item.date || TODAY,
-      mood: item.mood || "🙂",
-    })).map((entry) => {
-      if (typeof entry.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) {
-        throw new Error("Há uma data inválida em uma anotação da cópia.");
-      }
-      return entry;
-    }),
-    theme: parsed.theme === "dark" ? "dark" : "light",
-  };
-}
-
-async function importData(file) {
-  try {
-    pendingImportData = normalizeImportedData(JSON.parse(await file.text()));
-    showConfirmModal({
-      title: "Restaurar cópia de segurança?",
-      message: "A cópia vai substituir os dados atuais da sua conta. Deseja continuar?",
-      confirmLabel: "Restaurar cópia",
-      action: "confirm-import",
-      destructive: false,
-    });
-  } catch (error) {
-    console.error("Não foi possível restaurar a cópia:", error);
-    notify(error instanceof SyntaxError ? "Não foi possível ler o arquivo JSON." : error.message || "Não foi possível restaurar a cópia.");
-  } finally {
-    document.querySelector("#import-file").value = "";
-  }
-}
-
-async function restoreImportedData() {
-  const imported = pendingImportData;
-  pendingImportData = null;
-  if (!imported) {
-    closeConfirmModal();
-    notify("A cópia não está mais disponível para restauração.");
-    return;
-  }
-  const previousState = state;
-  state = imported;
-  const saved = persist();
-  closeConfirmModal();
-  if (!saved) {
-    state = previousState;
-    render();
-    return;
-  }
-  publishThemePreference();
-  render();
-  try {
-    await stateRepository.flush();
-    notify("Cópia de segurança restaurada e sincronizada.");
-  } catch (error) {
-    console.error("A cópia foi carregada, mas não foi sincronizada:", error);
-    notify("A cópia foi carregada, mas ainda não foi sincronizada. Confira sua conexão e o status de sincronização.");
-  }
-}
-
 document.addEventListener("click", (event) => {
   const calendarCreateMenu = document.querySelector(".calendar-create-menu");
   if (calendarCreateMenu && !calendarCreateMenu.contains(event.target)) {
@@ -2741,12 +2562,6 @@ document.addEventListener("click", (event) => {
     closeConfirmModal();
     render();
     if (saved) notify("Seus dados foram apagados da sua conta.");
-  } else if (action === "export") {
-    exportData();
-  } else if (action === "import") {
-    document.querySelector("#import-file").click();
-  } else if (action === "confirm-import") {
-    void restoreImportedData();
   }
 });
 
@@ -2796,14 +2611,7 @@ document.querySelector("#modal").addEventListener("close", () => {
   pendingRecurringSchedule = null;
   pendingPlannerSchedule = null;
 });
-document.querySelector("#confirm-modal").addEventListener("close", () => {
-  pendingImportData = null;
-});
 document.querySelector("#mobile-overlay").addEventListener("click", () => document.body.classList.remove("menu-open"));
-document.querySelector("#import-file").addEventListener("change", (event) => {
-  const file = event.target.files?.[0];
-  if (file) void importData(file);
-});
 export function startApp(repository, fallbackTheme = "light") {
   stateRepository = repository;
   state = createInitialState(fallbackTheme);

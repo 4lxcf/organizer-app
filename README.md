@@ -1,6 +1,6 @@
 # Meu ritmo
 
-Uma aplicação pessoal para organizar tarefas (com datas de início e fim e horários opcionais), compromissos independentes, calendário por hora nas visualizações de dia e semana, calendário mensal e suporte para arrastar e redimensionar tarefas entre datas e horários, hábitos, finanças, metas e diário.
+Uma aplicação pessoal para organizar tarefas (com datas de início e fim e horários opcionais), compromissos independentes, calendário por hora nas visualizações de dia e semana, calendário mensal e suporte para arrastar e redimensionar tarefas entre datas e horários, hábitos e finanças. Os módulos Metas e Diário estão temporariamente ocultos enquanto são concluídos; dados anteriormente salvos nesses módulos são preservados.
 
 ## Como abrir
 
@@ -38,7 +38,7 @@ O cadastro e o login usam Supabase Auth com e-mail e senha. A senha é enviada d
 
 A URL do projeto e a chave pública `publishable` ficam em [`src/infrastructure/supabaseClient.js`](./src/infrastructure/supabaseClient.js). Essa chave pode ser usada no navegador; nunca coloque uma chave `service_role` ou outra chave secreta no código. Sem a tabela ou as permissões RLS configuradas, o app informa que não conseguiu carregar os dados.
 
-Os dados são mantidos em tabelas relacionais separadas: `tasks`, `appointments`, `habits`, `finance_accounts`, `finance_categories`, `finance_transactions`, `goals`, `journal_entries` e `user_preferences`. Tarefas continuam no módulo Tarefas; compromissos são registros independentes, exibidos e gerenciados somente no Calendário. O script preserva os registros antigos de `user_data` durante a migração; depois do primeiro salvamento bem-sucedido pelo app atualizado, a cópia antiga daquele usuário é removida. Dados salvos anteriormente no navegador não são importados automaticamente; use **Dados e ajustes → Restaurar cópia** para importá-los.
+Os dados são mantidos em tabelas relacionais separadas: `tasks`, `appointments`, `habits`, `finance_accounts`, `finance_categories`, `finance_transactions`, `goals`, `journal_entries` e `user_preferences`. Tarefas continuam no módulo Tarefas; compromissos são registros independentes, exibidos e gerenciados somente no Calendário. O script preserva os registros antigos de `user_data` durante a migração; depois do primeiro salvamento bem-sucedido pelo app atualizado, a cópia antiga daquele usuário é removida. Dados que tenham sido salvos anteriormente no navegador não são importados automaticamente.
 
 Na tela de login e cadastro, o botão de tema alterna entre modo claro e escuro antes da autenticação. Essa preferência pré-login é guardada separadamente neste aparelho; depois de entrar, vale o tema salvo na conta.
 
@@ -60,6 +60,6 @@ Em **Finanças → Contas**, crie e edite contas informando nome, tipo e, opcion
 
 ## Dados e privacidade
 
-Os registros do app são salvos na conta Supabase e sincronizados quando houver conexão. Em **Dados e ajustes**, o status informa se a sincronização está ativa, em andamento ou se há dados que ainda não foram atualizados na nuvem. Você também pode baixar uma cópia de segurança em JSON e restaurá-la; a restauração substitui os dados atuais da conta e pede confirmação antes de salvar.
+Os registros do app são salvos na conta Supabase e sincronizados quando houver conexão. Em **Dados e ajustes**, o status informa se a sincronização está ativa, em andamento ou se há dados que ainda não foram atualizados na nuvem.
 
 Use **Dados e ajustes → Apagar todos os meus dados** para remover os registros da conta. Essa ação não pode ser desfeita.
