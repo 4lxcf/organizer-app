@@ -6,18 +6,33 @@
     <meta name="theme-color" content="#f6f7fb">
     <meta name="description" content="Um espaço pessoal para cuidar das tarefas, hábitos, planos e dinheiro.">
     <title>Meu ritmo — organização pessoal</title>
+    <script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="./src/presentation/styles.css">
     <script type="module" src="./src/main.js"></script>
   </head>
   <body>
-    <div class="app-shell">
+    <main class="auth-shell" id="auth-shell" aria-live="polite">
+      <button class="auth-theme-toggle" type="button" id="auth-theme-toggle" data-auth-action="toggle-theme">
+        <span class="auth-theme-icon" aria-hidden="true"></span>
+        <span class="auth-theme-label">Modo escuro</span>
+      </button>
+      <section class="auth-card" aria-labelledby="auth-title">
+        <a class="brand auth-brand" href="#" aria-label="Meu ritmo">
+          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span>meu<span class="brand-light">ritmo</span></span>
+        </a>
+        <div id="auth-content"></div>
+      </section>
+    </main>
+    <div class="app-shell" id="app-shell" hidden>
       <aside class="sidebar" id="sidebar" aria-label="Navegação principal">
         <a class="brand" href="#" data-nav="inicio" aria-label="Meu ritmo, início">
           <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
           <span>meu<span class="brand-light">ritmo</span></span>
+          <span class="brand-version">Versão 1.0</span>
         </a>
         <p class="sidebar-date" id="today-label"></p>
 
@@ -35,14 +50,14 @@
         <div class="sidebar-bottom">
           <div class="privacy-note">
             <span class="privacy-lock" data-icon="lock"></span>
-            <p>Seu espaço é privado.<br><strong>Os dados ficam neste aparelho.</strong></p>
+            <p id="privacy-note-copy">Seu espaço é privado.<br><strong>Os dados ficam na sua conta.</strong></p>
           </div>
           <button class="nav-item theme-toggle" data-action="theme" aria-label="Alternar tema"><span class="nav-icon" data-icon="moon"></span><span>Modo escuro</span></button>
           <button class="nav-item settings-link" data-nav="ajustes"><span class="nav-icon" data-icon="settings"></span><span>Dados e ajustes</span></button>
-          <div class="profile-card">
+          <div class="profile-card" id="profile-card">
             <span class="avatar">M</span>
             <span class="profile-name"><strong>Meu espaço</strong><small>Organização pessoal</small></span>
-            <span class="profile-dots" aria-hidden="true">···</span>
+            <button class="profile-action" type="button" aria-label="Sair da conta" data-auth-action="logout">Sair</button>
           </div>
         </div>
       </aside>

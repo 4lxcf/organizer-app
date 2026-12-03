@@ -11,6 +11,7 @@ import {
   compareTasksBySchedule,
   formatTaskTime,
   expandTaskOccurrences,
+  getTaskOccurrence,
   normalizeRecurrence,
   normalizeTask,
   normalizeTaskArea,
@@ -28,6 +29,7 @@ import {
   moveTaskToDate as moveTaskBetweenDays,
   saveTask,
   toggleTaskStatus,
+  updateRecurringTaskSchedule,
   updateTaskSchedule,
   deleteTask,
 } from "../application/taskService.js";
@@ -35,6 +37,12 @@ const TODAY = toISODate(new Date());
 const DEFAULT_FINANCE_CATEGORIES = {
   income: ["Salário", "Freelance", "Vendas", "Investimentos", "Aluguel recebido", "Benefícios", "Monetização", "Publicidade", "Afiliados", "Produtos digitais", "Outros"],
   expense: ["Alimentação", "Moradia", "Transporte", "Contas", "Saúde", "Educação", "Lazer", "Compras", "Assinaturas", "Equipamentos", "Edição e produção", "Softwares e ferramentas", "Impostos e taxas", "Outros"],
+};
+const FINANCE_ACCOUNT_TYPES = ["Conta Corrente", "Poupança", "Conta Salário", "Investimento"];
+const SYNC_STATUS_MESSAGES = {
+  synced: "Sincronização ativa. Todos os dados estão atualizados na nuvem.",
+  syncing: "Sincronizando os dados com a nuvem...",
+  error: "Falha na sincronização. Alguns dados podem não estar atualizados na nuvem.",
 };
 const SECTION_NAMES = {
   inicio: "Visão geral",
@@ -66,21 +74,26 @@ const ICONS = {
   trash: '<path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6"/>',
   flag: '<path d="M5 21V5m0 0c5-4 9 4 14 0v10c-5 4-9-4-14 0"/>',
   arrow: '<path d="M5 12h14m-7-7 7 7-7 7"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/>',
   circle: '<circle cx="12" cy="12" r="9"/>',
   close: '<path d="m18 6-12 12M6 6l12 12"/>',
-  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5m-5 5V3"/>',
-  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5m5-5v12"/>',
   heart: '<path d="M20.8 8.6c0 4.5-8.8 10-8.8 10s-8.8-5.5-8.8-10A4.6 4.6 0 0 1 12 6a4.6 4.6 0 0 1 8.8 2.6z"/>',
   trend: '<path d="m3 17 6-6 4 4 8-8"/><path d="M15 7h6v6"/>',
 };
 
-let state = { tasks: [], habits: [], transactions: [], financeCategories: { income: [], expense: [] }, goals: [], entries: [], theme: "light" };
+function createInitialState(theme = "light") {
+  return { tasks: [], appointments: [], habits: [], transactions: [], accounts: [{ id: "account-default", name: "Conta Principal", bank: "", type: "Conta Corrente" }], financeCategories: { income: [], expense: [] }, goals: [], entries: [], theme };
+}
+
+let state = createInitialState();
 let activeSection = "inicio";
 let taskSearch = "";
 let taskView = "weekly";
 let plannerDate = TODAY;
 let plannerView = "week";
 let financeView = "overview";
+let financeAccountId = "all";
 let financeYear = Number(TODAY.slice(0, 4));
 let financeMonth = TODAY.slice(5, 7);
 let financeChartMode = "annual";
@@ -89,8 +102,11 @@ let plannerDraggedTaskId = "";
 let draggedTaskId = "";
 let selectedMood = "🙂";
 let lastSavedJSON = null;
+let pendingRecurringSchedule = null;
+let pendingPlannerSchedule = null;
 let pendingImportData = null;
 let stateRepository;
+let plannerIndicatorInterval = null;
 
 function escapeHTML(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -98,8 +114,47 @@ function escapeHTML(value) {
   })[character]);
 }
 
+function sortAlphabetically(items, getLabel = (item) => item) {
+  return [...items].sort((a, b) => getLabel(a).localeCompare(getLabel(b), "pt-BR", { sensitivity: "base" }));
+}
+
 function makeId() {
   return globalThis.crypto?.randomUUID?.() ?? `item-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function normalizeFinanceAccounts(accounts) {
+  const normalized = Array.isArray(accounts)
+    ? accounts.filter((account) => account && typeof account.id === "string" && account.id
+      && typeof account.name === "string" && account.name.trim())
+      .map((account) => ({
+        id: account.id,
+        name: capitalizeTaskTitle(account.name),
+        bank: typeof account.bank === "string" ? capitalizeTaskTitle(account.bank) : "",
+        type: typeof account.type === "string" && account.type.trim()
+          ? capitalizeTaskTitle(account.type)
+          : FINANCE_ACCOUNT_TYPES[0],
+      }))
+    : [];
+  if (!normalized.length) return [{ id: "account-default", name: "Conta Principal", bank: "", type: FINANCE_ACCOUNT_TYPES[0] }];
+  const seen = new Set();
+  const unique = normalized.filter((account) => {
+    if (seen.has(account.id)) return false;
+    seen.add(account.id);
+    return true;
+  });
+  return unique.length ? unique : [{ id: "account-default", name: "Conta Principal", bank: "", type: FINANCE_ACCOUNT_TYPES[0] }];
+}
+
+function defaultFinanceAccountId() {
+  return state.accounts[0]?.id || "account-default";
+}
+
+function getFinanceAccount(id) {
+  return state.accounts.find((account) => account.id === id);
+}
+
+function financeAccountName(id) {
+  return getFinanceAccount(id)?.name || "Conta principal";
 }
 
 function normalizeFinanceCategories(categories, transactions = []) {
@@ -113,7 +168,7 @@ function normalizeFinanceCategories(categories, transactions = []) {
       .map((item) => item.category);
     [...savedCategories, ...transactionCategories].forEach((value) => {
       if (typeof value !== "string") return;
-      const category = value.trim();
+      const category = capitalizeTaskTitle(value);
       const key = category.toLocaleLowerCase("pt-BR");
       if (!category || seen.has(key)) return;
       seen.add(key);
@@ -125,7 +180,7 @@ function normalizeFinanceCategories(categories, transactions = []) {
 
 function financeCategoryNames(type) {
   if (!Object.hasOwn(DEFAULT_FINANCE_CATEGORIES, type)) return [];
-  return [...DEFAULT_FINANCE_CATEGORIES[type], ...(state.financeCategories[type] || [])];
+  return sortAlphabetically([...DEFAULT_FINANCE_CATEGORIES[type], ...(state.financeCategories[type] || [])]);
 }
 
 function icon(name, className = "") {
@@ -138,40 +193,56 @@ function hydrateIcons(root = document) {
   });
 }
 
-function loadState() {
-  try {
-    const saved = stateRepository.read();
-    if (!saved) {
-      lastSavedJSON = JSON.stringify(state);
-      return;
-    }
-    const parsed = JSON.parse(saved);
-    const collections = ["tasks", "habits", "transactions", "goals", "entries"];
-    if (!parsed || collections.some((key) => !Array.isArray(parsed[key]))) {
-      throw new Error("O arquivo local não tem o formato esperado.");
-    }
-    const transactions = parsed.transactions.filter((item) => item && typeof item.id === "string" && typeof item.title === "string")
-      .map((item) => normalizeFinanceTransaction({
-        ...item,
-        category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "Geral",
-      }));
-    state = {
-      tasks: parsed.tasks.filter((item) => item && typeof item.id === "string" && typeof item.title === "string").map(normalizeTask),
-      habits: parsed.habits.filter((item) => item && typeof item.id === "string" && typeof item.title === "string")
-        .map((item) => ({ ...item, title: capitalizeTaskTitle(item.title) })),
-      transactions,
-      financeCategories: normalizeFinanceCategories(parsed.financeCategories, transactions),
-      goals: parsed.goals.filter((item) => item && typeof item.id === "string" && typeof item.title === "string"),
-      entries: parsed.entries.filter((item) => item && typeof item.id === "string" && typeof item.content === "string"),
-      theme: parsed.theme === "dark" ? "dark" : "light",
-    };
+function loadState(fallbackTheme = "light") {
+  const saved = stateRepository.read();
+  if (!saved) {
     lastSavedJSON = JSON.stringify(state);
-  } catch (error) {
-    console.error("Não foi possível carregar os dados locais:", error);
-    state = { tasks: [], habits: [], transactions: [], financeCategories: { income: [], expense: [] }, goals: [], entries: [], theme: "light" };
-    lastSavedJSON = JSON.stringify(state);
-    window.setTimeout(() => notify("Não foi possível ler os dados salvos. A área foi aberta vazia; confira o console antes de salvar novos dados."), 150);
+    return;
   }
+  const parsed = JSON.parse(saved);
+  const collections = ["tasks", "habits", "transactions", "goals", "entries"];
+  if (!parsed || collections.some((key) => !Array.isArray(parsed[key]))) {
+    throw new Error("Os dados da conta não têm o formato esperado.");
+  }
+  const accounts = normalizeFinanceAccounts(parsed.accounts);
+  const accountIds = new Set(accounts.map((account) => account.id));
+  const transactions = parsed.transactions.filter((item) => item && typeof item.id === "string" && typeof item.title === "string")
+    .map((item) => normalizeFinanceTransaction({
+      ...item,
+      title: capitalizeTaskTitle(item.title),
+      category: typeof item.category === "string" && item.category.trim() ? capitalizeTaskTitle(item.category) : "Geral",
+      accountId: accountIds.has(item.accountId) ? item.accountId : accounts[0].id,
+    }));
+  state = {
+    tasks: parsed.tasks.filter((item) => item && typeof item.id === "string" && typeof item.title === "string").map(normalizeTask),
+    appointments: Array.isArray(parsed.appointments)
+      ? parsed.appointments.filter((item) => item && typeof item.id === "string" && typeof item.title === "string" && /^\d{4}-\d{2}-\d{2}$/.test(item.date))
+        .map((item) => {
+          const time = typeof item.time === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(item.time) ? item.time : "";
+          const endTime = time && typeof item.endTime === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(item.endTime) && item.endTime > time
+            ? item.endTime
+            : "";
+          return {
+            id: item.id,
+            title: capitalizeTaskTitle(item.title),
+            description: typeof item.description === "string" ? item.description : "",
+            date: item.date,
+            time,
+            endTime,
+          };
+        })
+      : [],
+    habits: parsed.habits.filter((item) => item && typeof item.id === "string" && typeof item.title === "string")
+      .map((item) => ({ ...item, title: capitalizeTaskTitle(item.title) })),
+    transactions,
+    accounts,
+    financeCategories: normalizeFinanceCategories(parsed.financeCategories, transactions),
+    goals: parsed.goals.filter((item) => item && typeof item.id === "string" && typeof item.title === "string")
+      .map((item) => ({ ...item, title: capitalizeTaskTitle(item.title) })),
+    entries: parsed.entries.filter((item) => item && typeof item.id === "string" && typeof item.content === "string"),
+    theme: parsed.theme === "dark" ? "dark" : parsed.theme === "light" ? "light" : fallbackTheme,
+  };
+  lastSavedJSON = JSON.stringify(state);
 }
 
 function persist() {
@@ -180,11 +251,17 @@ function persist() {
     updateNavCount();
     return true;
   } catch (error) {
-    console.error("Não foi possível salvar os dados locais:", error);
+    console.error("Não foi possível preparar os dados da conta para sincronização:", error);
     if (lastSavedJSON) state = JSON.parse(lastSavedJSON);
-    notify("Não foi possível salvar. Verifique o espaço disponível no navegador.");
+    notify("Não foi possível preparar a sincronização. Tente novamente.");
     return false;
   }
+}
+
+function publishThemePreference() {
+  window.dispatchEvent(new CustomEvent("app:theme-change", {
+    detail: { theme: state.theme },
+  }));
 }
 
 function notify(message) {
@@ -195,6 +272,11 @@ function notify(message) {
   region.append(toast);
   window.setTimeout(() => toast.remove(), 3600);
 }
+
+window.addEventListener("app:persistence-error", (event) => {
+  notify(event.detail?.message || "Não foi possível salvar as alterações.");
+});
+window.addEventListener("app:sync-status", updateSyncStatus);
 
 function formatDate(value, options = { day: "2-digit", month: "short" }) {
   if (!value) return "Sem data";
@@ -321,17 +403,40 @@ function getTaskForDate(date) {
     .filter((task) => taskIncludesDate(task, date));
 }
 
+function getCalendarItemsForDate(date) {
+  const tasks = getTaskForDate(date).map((task) => ({ ...task, calendarType: "task" }));
+  const appointments = state.appointments
+    .filter((appointment) => appointment.date === date)
+    .map((appointment) => ({ ...appointment, calendarType: "appointment" }));
+  return [...tasks, ...appointments].sort((a, b) => (a.time || "").localeCompare(b.time || "")
+    || a.calendarType.localeCompare(b.calendarType)
+    || a.title.localeCompare(b.title, "pt-BR"));
+}
+
+function calendarItemEndDate(item) {
+  return item.calendarType === "appointment" ? item.date : taskEndDate(item);
+}
+
+function calendarItemKey(item) {
+  return `${item.calendarType}:${item.id}`;
+}
+
 function getTaskById(id) {
   const occurrence = parseTaskOccurrenceId(id);
   return state.tasks.find((task) => task.id === (occurrence?.taskId || id));
 }
 
 function currentMonthTransactions() {
-  return financeTransactionsForMonth(TODAY.slice(0, 7));
+  const monthKey = TODAY.slice(0, 7);
+  const lastDay = new Date(Number(TODAY.slice(0, 4)), Number(TODAY.slice(5, 7)), 0, 12).getDate();
+  return financeTransactionsInRange(`${monthKey}-01`, `${monthKey}-${String(lastDay).padStart(2, "0")}`, "all");
 }
 
-function financeTransactionsInRange(startDate, endDate) {
-  return expandFinanceTransactions(state.transactions.map((item) => ({ ...item, date: item.date || TODAY })), startDate, endDate);
+function financeTransactionsInRange(startDate, endDate, accountId = financeAccountId) {
+  const transactions = accountId === "all"
+    ? state.transactions
+    : state.transactions.filter((item) => item.accountId === accountId);
+  return expandFinanceTransactions(transactions.map((item) => ({ ...item, date: item.date || TODAY })), startDate, endDate);
 }
 
 function financeTransactionsForMonth(monthKey) {
@@ -343,7 +448,10 @@ function financeTransactionsForMonth(monthKey) {
 function allFinanceTransactions() {
   const monthEndDay = new Date(Number(TODAY.slice(0, 4)), Number(TODAY.slice(5, 7)), 0, 12).getDate();
   const monthEnd = `${TODAY.slice(0, 7)}-${String(monthEndDay).padStart(2, "0")}`;
-  return state.transactions.flatMap((item) => {
+  const transactions = financeAccountId === "all"
+    ? state.transactions
+    : state.transactions.filter((item) => item.accountId === financeAccountId);
+  return transactions.flatMap((item) => {
     const startDate = item.date || TODAY;
     const endDate = item.recurrence
       ? [monthEnd, startDate, item.recurrence.endDate || ""].reduce((latest, date) => date > latest ? date : latest, monthEnd)
@@ -361,17 +469,12 @@ function renderHome() {
   const income = transactions.filter((item) => item.type === "income" && (!item.isRecurringOccurrence || item.paid))
     .reduce((sum, item) => sum + Number(item.amount || 0), 0);
   const expenses = transactions.filter((item) => item.type === "expense" && item.paid).reduce((sum, item) => sum + Number(item.amount || 0), 0);
-  const mainGoal = state.goals[0];
   const taskContent = todayTasks.length
     ? `<div class="task-list">${[...todayTasks].sort((a, b) => Number(a.done) - Number(b.done)).slice(0, 5).map(taskRow).join("")}</div>`
     : `<p class="empty-inline">Seu dia ainda está em branco. Adicione uma tarefa para começar a organizar suas prioridades.</p>`;
   const habitsContent = state.habits.length
     ? `<div class="habit-list">${state.habits.slice(0, 4).map(habitRow).join("")}</div>`
     : `<p class="empty-inline">Crie um hábito simples para acompanhar sua constância.</p>`;
-  const goalContent = mainGoal
-    ? goalMini(mainGoal)
-    : `<p class="empty-inline">Defina um objetivo que seja importante para você.</p>`;
-
   return `
     ${pageHeading("ORGANIZAÇÃO PESSOAL", "Um passo de cada vez", "Um espaço tranquilo para cuidar do que importa hoje.")}
     <div class="dashboard-grid">
@@ -398,10 +501,16 @@ function renderHome() {
       </div>
       <div class="dashboard-aside">
         <section class="panel"><div class="panel-heading"><div><h2>Pequenas constâncias</h2><p class="panel-subtitle">${doneHabits} de ${state.habits.length} feitos hoje</p></div><button class="text-button" data-nav="habitos">Ver todos</button></div>${habitsContent}</section>
-        <section class="panel"><div class="panel-heading"><div><h2>Um objetivo em foco</h2><p class="panel-subtitle">Continue avançando no seu ritmo</p></div><button class="text-button" data-nav="metas">Metas</button></div>${goalContent}</section>
-        <section class="panel"><div class="panel-heading"><div><h2>Uma nota para você</h2><p class="panel-subtitle">Registre como está se sentindo</p></div>${icon("book")}</div><p class="empty-inline">${state.entries.length ? "Suas reflexões ficam só neste aparelho." : "O diário é um espaço seu, sem cobranças."}</p><button class="text-button" data-nav="diario">Abrir diário ${icon("arrow")}</button></section>
       </div>
     </div>`;
+}
+
+function updateSyncStatus() {
+  const indicator = document.querySelector("[data-sync-status]");
+  if (!indicator || !stateRepository) return;
+  const status = stateRepository.getSyncStatus();
+  indicator.dataset.syncStatus = status;
+  indicator.querySelector("[data-sync-message]").textContent = SYNC_STATUS_MESSAGES[status];
 }
 
 function taskRow(task) {
@@ -541,12 +650,12 @@ function plannerRangeLabel(dates) {
   return `${formatDate(dates[0], { day: "2-digit", month: "short" })} — ${formatDate(dates[6], { day: "2-digit", month: "short", year: "numeric" })}`;
 }
 
-function plannerTaskCard(task, showDate = false, timedGrid = false, dayIndex = 0, segment = null) {
-  const areaIndex = AREAS.indexOf(normalizeTaskArea(task.area));
-  const recurringOccurrence = Boolean(task.occurrenceDate);
+function plannerEventCard(item, showDate = false, timedGrid = false, dayIndex = 0, segment = null) {
+  const isAppointment = item.calendarType === "appointment";
+  const areaIndex = AREAS.indexOf(normalizeTaskArea(item.area));
   const minuteOffset = segment?.startMinutes % 60 || 0;
-  const startMinutes = segment?.startMinutes ?? (task.time ? Number(task.time.slice(0, 2)) * 60 + Number(task.time.slice(3, 5)) : 0);
-  const endMinutes = segment?.endMinutes ?? (task.endTime ? Number(task.endTime.slice(0, 2)) * 60 + Number(task.endTime.slice(3, 5)) : startMinutes + 60);
+  const startMinutes = segment?.startMinutes ?? (item.time ? Number(item.time.slice(0, 2)) * 60 + Number(item.time.slice(3, 5)) : 0);
+  const endMinutes = segment?.endMinutes ?? (item.endTime ? Number(item.endTime.slice(0, 2)) * 60 + Number(item.endTime.slice(3, 5)) : startMinutes + 60);
   const eventDuration = endMinutes - startMinutes;
   const rowSpan = Math.max(1, Math.ceil((minuteOffset + eventDuration) / 60));
   const eventHeight = Math.max(14, eventDuration / 60 * 56 - 6);
@@ -557,15 +666,27 @@ function plannerTaskCard(task, showDate = false, timedGrid = false, dayIndex = 0
     : segment?.gridColumn
       ? ` style="grid-column:${segment.gridColumn};grid-row:${segment.gridRow};${segment.marginTop ? `margin-top:${segment.marginTop}px;` : ""}"`
     : "";
-  const segmentDate = segment?.date || task.date || "";
-  const segmentTime = segment?.startTime ?? task.time ?? "";
-  const eventMeta = showDate && (segment?.showTime || segment?.isStart) ? formatTaskTime(task) : "";
-  const dateHandles = !recurringOccurrence ? `${segment?.isStart ? `<span class="calendar-resize-handle resize-date-start" data-resize-edge="start-date" aria-hidden="true"></span>` : ""}${segment?.isEnd ? `<span class="calendar-resize-handle resize-date-end" data-resize-edge="end-date" aria-hidden="true"></span>` : ""}` : "";
-  const timeHandles = timedGrid && !recurringOccurrence ? `${segment?.isStart ? `<span class="calendar-resize-handle resize-time-start" data-resize-edge="start-time" aria-hidden="true"></span>` : ""}${segment?.isEnd ? `<span class="calendar-resize-handle resize-time-end" data-resize-edge="end-time" aria-hidden="true"></span>` : ""}` : "";
-  return `<button class="calendar-event area-color-${areaIndex} ${task.done ? "is-complete" : ""} ${timedGrid ? "calendar-event--timed" : ""} ${(timedGrid && eventDuration <= 30) || segment?.compact ? "calendar-event--compact" : ""} ${segment?.monthSpan ? "calendar-month-span" : ""} ${segment?.continuesBefore ? "continues-before" : ""} ${segment?.continuesAfter ? "continues-after" : ""}"${eventStyle} data-action="edit-task" data-id="${escapeAttr(task.id)}" data-calendar-date="${escapeAttr(segmentDate)}" data-calendar-time="${escapeAttr(segmentTime)}" draggable="${!recurringOccurrence}" aria-label="Editar ${escapeAttr(task.title)}${task.recurrence ? `, repetição ${escapeAttr(recurrenceLabel(task.recurrence.frequency))}` : ""}${formatTaskTime(task) ? ` no horário ${escapeAttr(formatTaskTime(task))}` : ""}">
-    <span class="calendar-event-title">${escapeHTML(task.title)}</span>
+  const segmentDate = segment?.date || item.date || "";
+  const segmentTime = segment?.startTime ?? item.time ?? "";
+  const eventMeta = showDate && (segment?.showTime || segment?.isStart) ? formatTaskTime(item) : "";
+  const dateHandles = !isAppointment && segment?.isStart
+    ? `<span class="calendar-resize-handle resize-date-start" data-resize-edge="start-date" aria-hidden="true"></span>`
+    : "";
+  const dateEndHandle = !isAppointment && segment?.isEnd
+    ? `<span class="calendar-resize-handle resize-date-end" data-resize-edge="end-date" aria-hidden="true"></span>`
+    : "";
+  const timeHandles = !isAppointment && timedGrid
+    ? `${segment?.isStart ? `<span class="calendar-resize-handle resize-time-start" data-resize-edge="start-time" aria-hidden="true"></span>` : ""}${segment?.isEnd ? `<span class="calendar-resize-handle resize-time-end" data-resize-edge="end-time" aria-hidden="true"></span>` : ""}`
+    : "";
+  const eventType = isAppointment ? "Compromisso" : "Tarefa";
+  const editAction = isAppointment ? "edit-appointment" : "edit-task";
+  const eventColor = isAppointment ? "calendar-appointment" : `area-color-${areaIndex}`;
+  const dragAttributes = isAppointment ? "" : ' draggable="true"';
+  return `<button class="calendar-event ${eventColor} ${!isAppointment && item.done ? "is-complete" : ""} ${timedGrid ? "calendar-event--timed" : ""} ${(timedGrid && eventDuration <= 30) || segment?.compact ? "calendar-event--compact" : ""} ${segment?.monthSpan ? "calendar-month-span" : ""} ${segment?.continuesBefore ? "continues-before" : ""} ${segment?.continuesAfter ? "continues-after" : ""}"${eventStyle} data-action="${editAction}" data-id="${escapeAttr(item.id)}" data-calendar-date="${escapeAttr(segmentDate)}" data-calendar-time="${escapeAttr(segmentTime)}"${dragAttributes} aria-label="${eventType}: ${escapeAttr(item.title)}${formatTaskTime(item) ? `, ${escapeAttr(formatTaskTime(item))}` : ""}"${item.description ? ` title="${escapeAttr(item.description)}"` : ""}>
+    <span class="calendar-event-kind">${eventType}</span>
+    <span class="calendar-event-title">${escapeHTML(item.title)}</span>
     ${showDate && eventMeta ? `<span class="calendar-event-meta">${escapeHTML(eventMeta)}</span>` : ""}
-    ${dateHandles}${timeHandles}
+    ${dateHandles}${dateEndHandle}${timeHandles}
   </button>`;
 }
 
@@ -576,13 +697,13 @@ function plannerDayHeader(date) {
 }
 
 function renderUntimedLane(dates) {
-  const taskMap = new Map(dates.flatMap((date) => getTaskForDate(date))
-    .filter((task) => !task.time)
-    .map((task) => [task.id, task]));
-  const { tasks, laneCount } = layoutCalendarTaskSpans([...taskMap.values()], dates);
+  const itemMap = new Map(dates.flatMap((date) => getCalendarItemsForDate(date))
+    .filter((item) => !item.time)
+    .map((item) => [calendarItemKey(item), item]));
+  const { tasks, laneCount } = layoutCalendarTaskSpans([...itemMap.values()], dates);
   const rowCount = Math.max(1, laneCount);
   const cells = dates.map((date, index) => `<div class="calendar-lane-cell" data-calendar-date="${date}" style="grid-column:${index + 2};grid-row:1 / span ${rowCount}"></div>`).join("");
-  const cards = tasks.map(({ task, span, gridRow }) => plannerTaskCard(task, Boolean(task.time), false, span.startIndex, {
+  const cards = tasks.map(({ task, span, gridRow }) => plannerEventCard(task, Boolean(task.time), false, span.startIndex, {
     date: dates[span.startIndex],
     isStart: span.startsInRange,
     isEnd: span.endsInRange,
@@ -600,17 +721,18 @@ function renderUntimedLane(dates) {
 }
 
 function calendarTaskDateSpan(task, dates) {
-  if (!task.date || !dates.length || task.date > dates[dates.length - 1] || taskEndDate(task) < dates[0]) return null;
+  const eventEndDate = calendarItemEndDate(task);
+  if (!task.date || !dates.length || task.date > dates[dates.length - 1] || eventEndDate < dates[0]) return null;
   const firstVisibleDateIndex = dates.findIndex((date) => date >= task.date);
   const lastVisibleDateIndex = dates.reduce((lastIndex, date, index) => (
-    date <= taskEndDate(task) ? index : lastIndex
+    date <= eventEndDate ? index : lastIndex
   ), -1);
   if (firstVisibleDateIndex < 0 || lastVisibleDateIndex < firstVisibleDateIndex) return null;
   return {
     startIndex: firstVisibleDateIndex,
     endIndex: lastVisibleDateIndex,
     startsInRange: task.date >= dates[0],
-    endsInRange: taskEndDate(task) <= dates[dates.length - 1],
+    endsInRange: eventEndDate <= dates[dates.length - 1],
   };
 }
 
@@ -633,10 +755,10 @@ function layoutCalendarTaskSpans(sourceTasks, dates) {
 
 function renderDayWeekGrid(dates) {
   const columns = `54px repeat(${dates.length}, minmax(${plannerView === "day" ? "320px" : "105px"}, 1fr))`;
-  const taskMap = new Map(dates.flatMap((date) => getTaskForDate(date))
-    .filter((task) => task.time)
-    .map((task) => [task.id, task]));
-  const timedTasks = [...taskMap.values()]
+  const itemMap = new Map(dates.flatMap((date) => getCalendarItemsForDate(date))
+    .filter((item) => item.time)
+    .map((item) => [calendarItemKey(item), item]));
+  const timedTasks = [...itemMap.values()]
     .sort((a, b) => a.time.localeCompare(b.time))
     .flatMap((task) => {
       const span = calendarTaskDateSpan(task, dates);
@@ -645,11 +767,11 @@ function renderDayWeekGrid(dates) {
       const taskEndMinutes = task.endTime
         ? Number(task.endTime.slice(0, 2)) * 60 + Number(task.endTime.slice(3, 5))
         : Math.min(1440, taskStartMinutes + 60);
-      const crossesMidnight = Boolean(task.endTime && task.endTime <= task.time && taskEndDate(task) > task.date);
+      const crossesMidnight = Boolean(task.endTime && task.endTime <= task.time && calendarItemEndDate(task) > task.date);
       const endMinutes = crossesMidnight
         ? taskStartMinutes + 60
         : taskEndMinutes < taskStartMinutes ? taskStartMinutes + 60 : taskEndMinutes;
-      return [plannerTaskCard(task, true, true, span.startIndex, {
+      return [plannerEventCard(task, true, true, span.startIndex, {
         date: dates[span.startIndex],
         startMinutes: taskStartMinutes,
         endMinutes,
@@ -681,27 +803,27 @@ function renderDayWeekGrid(dates) {
 
 function renderMonthGrid(dates) {
   const weekdays = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"];
-  const monthCardPitch = 47;
+  const monthCardPitch = 54;
   const monthCardOffset = 35;
   const maxVisibleTasks = 4;
   const headers = weekdays.map((weekday) => `<div class="calendar-month-weekday">${weekday}</div>`).join("");
   const weekRows = Array.from({ length: dates.length / 7 }, (_, weekIndex) => {
     const weekDates = dates.slice(weekIndex * 7, weekIndex * 7 + 7);
-    const tasksByDate = weekDates.map((date) => [...new Map(getTaskForDate(date)
-      .map((task) => [task.id, task])).values()]
+    const tasksByDate = weekDates.map((date) => getCalendarItemsForDate(date)
       .sort((a, b) => Number(Boolean(a.time)) - Number(Boolean(b.time))
         || (a.time || "").localeCompare(b.time || "")
         || a.date.localeCompare(b.date)
+        || a.calendarType.localeCompare(b.calendarType)
         || a.id.localeCompare(b.id)));
     const visibleRanksByDate = new Map();
     const overflowByDate = new Map();
     tasksByDate.forEach((tasks, index) => {
       visibleRanksByDate.set(weekDates[index], new Map(tasks.slice(0, maxVisibleTasks)
-        .map((task, rank) => [task.id, rank])));
+        .map((task, rank) => [calendarItemKey(task), rank])));
       overflowByDate.set(weekDates[index], Math.max(0, tasks.length - maxVisibleTasks));
     });
 
-    const uniqueTasks = new Map(tasksByDate.flat().map((task) => [task.id, task]));
+    const uniqueTasks = new Map(tasksByDate.flat().map((task) => [calendarItemKey(task), task]));
     const visibleSegments = [...uniqueTasks.values()].flatMap((task) => {
       const segments = [];
       let segmentStart = -1;
@@ -712,7 +834,7 @@ function renderMonthGrid(dates) {
         segmentStart = -1;
       };
       weekDates.forEach((date, index) => {
-        const rank = visibleRanksByDate.get(date).get(task.id);
+        const rank = visibleRanksByDate.get(date).get(calendarItemKey(task));
         if (rank === undefined || (segmentStart >= 0 && rank !== segmentRank)) {
           finishSegment(index - 1);
         }
@@ -729,16 +851,16 @@ function renderMonthGrid(dates) {
       const inMonth = date.slice(0, 7) === plannerDate.slice(0, 7);
       return `<section class="calendar-month-cell ${inMonth ? "" : "is-outside-month"} ${date === TODAY ? "is-today" : ""}" data-calendar-date="${date}">
         <button class="calendar-month-date" data-action="planner-select-day" data-date="${date}" aria-label="Ver ${formatDate(date, { weekday: "long", day: "numeric", month: "long" })}">${Number(date.slice(-2))}</button>
-        ${overflowByDate.get(date) ? `<button class="calendar-more-tasks" data-action="planner-select-day" data-date="${date}" aria-label="Ver ${overflowByDate.get(date)} tarefas adicionais em ${formatDate(date, { day: "numeric", month: "long" })}">+${overflowByDate.get(date)} tarefas</button>` : ""}
+        ${overflowByDate.get(date) ? `<button class="calendar-more-tasks" data-action="planner-select-day" data-date="${date}" aria-label="Ver ${overflowByDate.get(date)} eventos adicionais em ${formatDate(date, { day: "numeric", month: "long" })}">+${overflowByDate.get(date)} eventos</button>` : ""}
       </section>`;
     }).join("");
-    const cards = visibleSegments.map(({ task, startIndex, endIndex, rank }) => plannerTaskCard(task, Boolean(task.time), false, startIndex, {
+    const cards = visibleSegments.map(({ task, startIndex, endIndex, rank }) => plannerEventCard(task, Boolean(task.time), false, startIndex, {
       date: weekDates[startIndex],
       isStart: task.date === weekDates[startIndex],
-      isEnd: taskEndDate(task) === weekDates[endIndex],
+      isEnd: calendarItemEndDate(task) === weekDates[endIndex],
       showTime: Boolean(task.time),
       continuesBefore: task.date < weekDates[startIndex],
-      continuesAfter: taskEndDate(task) > weekDates[endIndex],
+      continuesAfter: calendarItemEndDate(task) > weekDates[endIndex],
       leftPercent: `calc(${startIndex * 100 / 7}% + 4px)`,
       widthPercent: `calc(${(endIndex - startIndex + 1) * 100 / 7}% - 8px)`,
       marginTop: monthCardOffset + rank * monthCardPitch,
@@ -754,25 +876,76 @@ function renderMonthGrid(dates) {
 
 function renderPlanner() {
   const dates = getPlannerDates();
+  const calendarActions = `<div class="calendar-create-menu">
+    <button class="icon-button calendar-create-trigger" type="button" data-action="toggle-calendar-create" aria-label="Criar item no calendário" aria-expanded="false" aria-controls="calendar-create-dropdown">${icon("plus")}</button>
+    <div class="calendar-create-dropdown" id="calendar-create-dropdown" role="group" aria-label="Escolha o que deseja criar" hidden>
+      <button class="calendar-create-option" type="button" data-action="add-task"><span class="calendar-create-option-icon">${icon("check")}</span><span><strong>Tarefa</strong><small>Algo que você precisa fazer</small></span></button>
+      <button class="calendar-create-option" type="button" data-action="add-appointment"><span class="calendar-create-option-icon">${icon("calendar")}</span><span><strong>Compromisso</strong><small>Um evento a que você precisa comparecer</small></span></button>
+    </div>
+  </div>`;
   const viewButtons = [
     ["day", "Dia"],
     ["week", "Semana"],
     ["month", "Mês"],
   ].map(([view, label]) => `<button class="planner-view-button ${plannerView === view ? "is-active" : ""}" data-action="planner-view" data-view="${view}" aria-pressed="${plannerView === view}">${label}</button>`).join("");
   return `
-    ${pageHeading("UM OLHAR MAIS AMPLO", "Calendário", "Enxergue sua semana com calma e sem deixar nada escapar.", emptyAction("Adicionar tarefa", "add-task"))}
+    <div class="page-heading calendar-page-heading"><div><p class="eyebrow">TAREFAS E COMPROMISSOS</p><h1>Calendário</h1><p>Organize o que você precisa fazer e os eventos aos quais precisa comparecer.</p></div>${calendarActions}</div>
     <section class="panel planner-panel">
       <div class="panel-heading planner-toolbar">
         <div><p class="panel-subtitle">${plannerRangeLabel(dates)}</p></div>
         <div class="planner-controls"><div class="planner-view-switch" role="group" aria-label="Visualização do calendário">${viewButtons}</div><div class="planner-actions"><button class="icon-button" data-action="planner-shift" data-step="-1" aria-label="Período anterior">‹</button><button class="button button-secondary" data-action="planner-today">Hoje</button><button class="icon-button" data-action="planner-shift" data-step="1" aria-label="Próximo período">›</button></div></div>
       </div>
+      <div class="calendar-legend" aria-label="Tipos de item no calendário"><span><i class="calendar-legend-task"></i>Tarefa</span><span><i class="calendar-legend-appointment"></i>Compromisso</span></div>
       ${plannerView === "month" ? renderMonthGrid(dates) : renderDayWeekGrid(dates)}
-      <p class="calendar-help">Arraste tarefas para mudar o início. Use as alças nas bordas para ajustar as datas e, na visualização de dia/semana, os horários.</p>
+      <p class="calendar-help">Clique em um compromisso para editar. Arraste tarefas para mudar o início e use as alças nas bordas para ajustar datas e horários.</p>
     </section>`;
 }
 
-function movePlannerTask(taskId, dropTarget, clientY) {
-  const task = state.tasks.find((item) => item.id === taskId);
+function setCalendarCreateMenuOpen(open) {
+  const trigger = document.querySelector(".calendar-create-trigger");
+  const dropdown = document.querySelector(".calendar-create-dropdown");
+  if (!trigger || !dropdown) return;
+  trigger.setAttribute("aria-expanded", String(open));
+  trigger.classList.toggle("is-open", open);
+  dropdown.hidden = !open;
+}
+
+function plannerTaskIntervalsOnDate(task, date) {
+  const taskEnd = taskEndDate(task);
+  if (!task.date || date < task.date || date > taskEnd) return [];
+  if (!task.time) return [[0, 1440]];
+
+  const start = Number(task.time.slice(0, 2)) * 60 + Number(task.time.slice(3, 5));
+  const end = task.endTime
+    ? Number(task.endTime.slice(0, 2)) * 60 + Number(task.endTime.slice(3, 5))
+    : start + 60;
+  const duration = end <= start ? 60 : end - start;
+  const adjustedEnd = start + duration;
+  return adjustedEnd > 1440
+    ? [[start, 1440], [0, adjustedEnd - 1440]]
+    : [[start, adjustedEnd]];
+}
+
+function findPlannerScheduleConflict(taskId, schedule) {
+  if (!schedule.date) return null;
+  const proposed = { ...schedule, endDate: schedule.endDate || schedule.date };
+  for (let date = proposed.date; date <= proposed.endDate; date = addDays(date, 1)) {
+    const proposedIntervals = plannerTaskIntervalsOnDate(proposed, date);
+    for (const task of getTaskForDate(date)) {
+      if (task.id === taskId) continue;
+      const taskIntervals = plannerTaskIntervalsOnDate(task, date);
+      if (proposedIntervals.some(([start, end]) => taskIntervals.some(([otherStart, otherEnd]) => (
+        start < otherEnd && otherStart < end
+      )))) return task;
+    }
+  }
+  return null;
+}
+
+function movePlannerTask(taskId, dropTarget, clientX, clientY) {
+  const occurrence = parseTaskOccurrenceId(taskId);
+  const series = state.tasks.find((item) => item.id === (occurrence?.taskId || taskId));
+  const task = occurrence && series?.recurrence ? getTaskOccurrence(series, occurrence.date) : series;
   if (!task) return;
 
   const target = dropTarget.closest(".calendar-event, .calendar-hour-cell, .calendar-lane-cell, .calendar-month-cell, .calendar-undated-drop");
@@ -789,9 +962,10 @@ function movePlannerTask(taskId, dropTarget, clientY) {
     if (task.time && task.endTime) {
       const oldStart = Number(task.time.slice(0, 2)) * 60 + Number(task.time.slice(3, 5));
       const oldEnd = Number(task.endTime.slice(0, 2)) * 60 + Number(task.endTime.slice(3, 5));
-      const duration = oldEnd - oldStart;
+      const duration = (oldEnd - oldStart + 1440) % 1440;
       startMinutes = Math.min(startMinutes, Math.floor((1439 - duration) / 15) * 15);
-      endTime = `${String(Math.floor((startMinutes + duration) / 60)).padStart(2, "0")}:${String((startMinutes + duration) % 60).padStart(2, "0")}`;
+      const shiftedEnd = (startMinutes + duration) % 1440;
+      endTime = `${String(Math.floor(shiftedEnd / 60)).padStart(2, "0")}:${String(shiftedEnd % 60).padStart(2, "0")}`;
     }
     time = `${String(Math.floor(startMinutes / 60)).padStart(2, "0")}:${String(startMinutes % 60).padStart(2, "0")}`;
   };
@@ -819,12 +993,13 @@ function movePlannerTask(taskId, dropTarget, clientY) {
   }
 
   if (task.date === date && taskEndDate(task) === endDate && task.time === time && task.endTime === endTime) return;
-  state.tasks = updateTaskSchedule(state.tasks, taskId, { date, endDate, time, endTime });
-  if (!persist()) {
-    render();
+  const schedule = { date, endDate, time, endTime };
+  const conflict = findPlannerScheduleConflict(taskId, schedule);
+  if (conflict) {
+    showPlannerScheduleConflictPrompt(taskId, schedule, conflict.title, "move");
     return;
   }
-  render();
+  applyPlannerTaskSchedule(taskId, schedule);
 }
 
 function moveTaskToBoard(taskId, target) {
@@ -921,7 +1096,9 @@ function updatePlannerSnapIndicator(event, target) {
 }
 
 function resizePlannerTask(taskId, edge, value) {
-  const task = state.tasks.find((item) => item.id === taskId);
+  const occurrence = parseTaskOccurrenceId(taskId);
+  const series = state.tasks.find((item) => item.id === (occurrence?.taskId || taskId));
+  const task = occurrence && series?.recurrence ? getTaskOccurrence(series, occurrence.date) : series;
   if (!task || !value) return;
   let updated = { ...task };
   if (edge === "start-date" && value <= taskEndDate(task)) updated.date = value;
@@ -935,7 +1112,91 @@ function resizePlannerTask(taskId, edge, value) {
   }
   if (updated.date === task.date && updated.endDate === taskEndDate(task)
     && updated.time === task.time && updated.endTime === task.endTime) return;
-  state.tasks = updateTaskSchedule(state.tasks, taskId, updated);
+  const schedule = {
+    date: updated.date,
+    endDate: updated.endDate,
+    time: updated.time,
+    endTime: updated.endTime,
+  };
+  const conflict = findPlannerScheduleConflict(taskId, schedule);
+  if (conflict) {
+    showPlannerScheduleConflictPrompt(taskId, schedule, conflict.title, "resize");
+    return;
+  }
+  applyPlannerTaskSchedule(taskId, schedule);
+}
+
+function showRecurringSchedulePrompt(taskId, occurrenceDate, schedule) {
+  const task = state.tasks.find((item) => item.id === taskId);
+  if (!task) return;
+  pendingRecurringSchedule = { taskId, occurrenceDate, schedule };
+  const modal = document.querySelector("#modal");
+  modal.classList.remove("modal-task");
+  document.querySelector("#modal-content").innerHTML = `<div class="modal-header"><h2>Alterar tarefa recorrente?</h2><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button></div><div class="recurring-edit-prompt"><p>Como deseja aplicar a alteração feita em <strong>${escapeHTML(task.title)}</strong>?</p><div class="modal-actions"><button type="button" class="button button-secondary" data-action="recurring-schedule-scope" data-scope="occurrence">Somente esta ocorrência</button><button type="button" class="button button-primary" data-action="recurring-schedule-scope" data-scope="series">Todas as ocorrências</button></div><button type="button" class="recurring-edit-cancel" data-action="close-modal">Cancelar</button></div>`;
+  modal.showModal();
+  modal.querySelector('[data-action="recurring-schedule-scope"]')?.focus();
+}
+
+function showPlannerScheduleConflictPrompt(taskId, schedule, occupiedTaskTitle, action) {
+  const task = getTaskById(taskId);
+  if (!task) return;
+  pendingPlannerSchedule = { taskId, schedule };
+  const startDate = schedule.date
+    ? formatDate(schedule.date, { weekday: "long", day: "numeric", month: "long" })
+    : "a lista de tarefas sem data";
+  const endDate = schedule.endDate && schedule.endDate !== schedule.date
+    ? ` até ${formatDate(schedule.endDate, { weekday: "long", day: "numeric", month: "long" })}`
+    : "";
+  const time = schedule.time
+    ? `, das ${schedule.time}${schedule.endTime ? ` às ${schedule.endTime}` : ""}`
+    : "";
+  const actionLabel = action === "resize" ? "redimensionar" : "mover";
+  const confirmLabel = action === "resize" ? "Redimensionar mesmo assim" : "Mover mesmo assim";
+  const modal = document.querySelector("#modal");
+  modal.classList.remove("modal-task");
+  document.querySelector("#modal-content").innerHTML = `<div class="modal-header"><h2>Conflito na agenda</h2><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button></div><div class="recurring-edit-prompt"><p>A alteração de <strong>${escapeHTML(task.title)}</strong> vai se sobrepor à tarefa <strong>${escapeHTML(occupiedTaskTitle)}</strong>. Deseja ${actionLabel} para ${escapeHTML(`${startDate}${endDate}${time}`)}?</p><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button type="button" class="button button-primary" data-action="confirm-planner-schedule">${confirmLabel}</button></div></div>`;
+  modal.showModal();
+  modal.querySelector('[data-action="confirm-planner-schedule"]')?.focus();
+}
+
+function confirmPlannerSchedule() {
+  const pending = pendingPlannerSchedule;
+  pendingPlannerSchedule = null;
+  const modal = document.querySelector("#modal");
+  if (modal.open) modal.close();
+  if (pending) applyPlannerTaskSchedule(pending.taskId, pending.schedule);
+}
+
+function applyPlannerTaskSchedule(taskId, schedule) {
+  const occurrence = parseTaskOccurrenceId(taskId);
+  if (occurrence) {
+    const series = state.tasks.find((item) => item.id === occurrence.taskId);
+    if (series?.recurrence) {
+      showRecurringSchedulePrompt(series.id, occurrence.date, schedule);
+      return;
+    }
+  }
+  state.tasks = updateTaskSchedule(state.tasks, taskId, schedule);
+  if (!persist()) {
+    render();
+    return;
+  }
+  render();
+}
+
+function applyRecurringScheduleScope(scope) {
+  const pending = pendingRecurringSchedule;
+  pendingRecurringSchedule = null;
+  if (!pending) return;
+  state.tasks = updateRecurringTaskSchedule(
+    state.tasks,
+    pending.taskId,
+    pending.occurrenceDate,
+    pending.schedule,
+    scope,
+  );
+  const modal = document.querySelector("#modal");
+  if (modal.open) modal.close();
   if (!persist()) {
     render();
     return;
@@ -1076,7 +1337,7 @@ document.addEventListener("drop", (event) => {
   const target = event.target.closest(".planner-panel .calendar-event, .planner-panel .calendar-hour-cell, .planner-panel .calendar-lane-cell, .planner-panel .calendar-month-cell, .planner-panel .calendar-undated-drop");
   if (!target || !event.dataTransfer) return;
   event.preventDefault();
-  movePlannerTask(event.dataTransfer.getData("text/plain"), target, event.clientY);
+  movePlannerTask(event.dataTransfer.getData("text/plain"), target, event.clientX, event.clientY);
   document.querySelectorAll(".is-drop-target, .is-dragging").forEach((element) => element.classList.remove("is-drop-target", "is-dragging"));
   clearPlannerSnapIndicator();
 });
@@ -1128,8 +1389,14 @@ function financeTotals(items) {
 }
 
 function financeTabs() {
-  const tabs = [["overview", "Visão geral"], ["transactions", "Movimentações"], ["categories", "Categorias"]];
+  const tabs = [["overview", "Visão geral"], ["transactions", "Movimentações"], ["categories", "Categorias"], ["accounts", "Contas"]];
   return `<nav class="finance-tabs" aria-label="Seções financeiras">${tabs.map(([view, label]) => `<button class="finance-tab ${financeView === view ? "is-active" : ""}" type="button" aria-current="${financeView === view ? "page" : "false"}" data-finance-view="${view}">${label}</button>`).join("")}</nav>`;
+}
+
+function financeAccountFilter() {
+  const selectedAccountExists = state.accounts.some((account) => account.id === financeAccountId);
+  if (!selectedAccountExists) financeAccountId = "all";
+  return `<label class="finance-account-filter"><span>Conta</span><select data-finance-account-filter aria-label="Filtrar por conta"><option value="all" ${financeAccountId === "all" ? "selected" : ""}>Todas as contas</option>${sortAlphabetically(state.accounts, (account) => account.name).map((account) => `<option value="${escapeAttr(account.id)}" ${financeAccountId === account.id ? "selected" : ""}>${escapeHTML(account.name)} · ${escapeHTML(account.type)}${account.bank ? ` · ${escapeHTML(account.bank)}` : ""}</option>`).join("")}</select></label>`;
 }
 
 function financeTransactionRows(items) {
@@ -1139,7 +1406,7 @@ function financeTransactionRows(items) {
     const deleteLabel = item.isRecurringOccurrence
       ? `Excluir ocorrência de ${item.title} em ${formatDate(item.date)}`
       : `Excluir ${item.title}`;
-    return `<tr><td>${formatDate(item.date)}</td><td>${escapeHTML(item.title)}${item.isRecurringOccurrence ? `<small class="finance-recurring-mark">Recorrente</small>` : ""}</td><td>${escapeHTML(item.category || "Geral")}</td><td class="${item.type === "income" ? "money-positive" : "money-negative"}">${item.type === "income" ? "+" : "−"} ${formatMoney(item.amount)}</td><td>${canToggleStatus ? `<button class="status-pill ${item.paid ? "paid" : ""}" data-action="toggle-paid" data-id="${escapeAttr(item.id)}">${status}</button>` : `<span class="status-pill paid">${status}</span>`}</td><td><button class="small-icon-button finance-transaction-delete" type="button" data-action="delete-finance" data-id="${escapeAttr(item.id)}" aria-label="${escapeAttr(deleteLabel)}">${icon("trash")}</button></td></tr>`;
+    return `<tr><td>${formatDate(item.date)}</td><td>${escapeHTML(item.title)}${item.isRecurringOccurrence ? `<small class="finance-recurring-mark">Recorrente</small>` : ""}${state.accounts.length > 1 ? `<small class="finance-account-mark">${escapeHTML(financeAccountName(item.accountId))}</small>` : ""}</td><td>${escapeHTML(item.category || "Geral")}</td><td class="${item.type === "income" ? "money-positive" : "money-negative"}">${item.type === "income" ? "+" : "−"} ${formatMoney(item.amount)}</td><td>${canToggleStatus ? `<button class="status-pill ${item.paid ? "paid" : ""}" data-action="toggle-paid" data-id="${escapeAttr(item.id)}">${status}</button>` : `<span class="status-pill paid">${status}</span>`}</td><td><button class="small-icon-button finance-transaction-delete" type="button" data-action="delete-finance" data-id="${escapeAttr(item.id)}" aria-label="${escapeAttr(deleteLabel)}">${icon("trash")}</button></td></tr>`;
   }).join("");
 }
 
@@ -1176,7 +1443,10 @@ function financeYearChart() {
 function financeLifetimeChart() {
   let firstYear = financeYear;
   let lastYear = financeYear;
-  state.transactions.forEach((item) => {
+  const transactions = financeAccountId === "all"
+    ? state.transactions
+    : state.transactions.filter((item) => item.accountId === financeAccountId);
+  transactions.forEach((item) => {
     const year = Number(financeMonthKey(item).slice(0, 4));
     if (!Number.isInteger(year) || year < 1000 || year > 9999) return;
     firstYear = Math.min(firstYear, year);
@@ -1258,12 +1528,20 @@ function renderFinanceOverview(monthItems) {
       <article class="finance-metric"><span class="finance-metric-icon is-balance">${icon("wallet")}</span><div><p class="stat-label">Saldo do mês</p><p class="finance-metric-value ${totals.income >= totals.expense ? "money-positive" : "money-negative"}">${formatMoney(totals.income - totals.expense)}</p><small>${escapeHTML(monthLabel)}</small></div></article>
       <article class="finance-metric"><span class="finance-metric-icon is-income">${icon("trend")}</span><div><p class="stat-label">Entradas</p><p class="finance-metric-value money-positive">${formatMoney(totals.income)}</p><small>${escapeHTML(monthLabel)}</small></div></article>
       <article class="finance-metric"><span class="finance-metric-icon is-expense">${icon("wallet")}</span><div><p class="stat-label">Saídas</p><p class="finance-metric-value money-negative">${formatMoney(totals.expense)}</p><small>${escapeHTML(monthLabel)} · despesas pagas</small></div></article>
-      <article class="finance-metric"><span class="finance-metric-icon is-pending">${icon("calendar")}</span><div><p class="stat-label">Em aberto</p><p class="finance-metric-value">${formatMoney(pendingAmount)}</p><section class="finance-pending ${pending.length ? "has-pending" : ""}" role="status"><span>${icon(pending.length ? "calendar" : "check")}</span><p>${pending.length ? `<strong>${pending.length} ${pending.length === 1 ? "despesa pendente" : "despesas pendentes"}</strong>` : "Sem despesas pendentes."}</p></section></div></article>
+      <article class="finance-metric"><span class="finance-metric-icon is-pending">${icon("calendar")}</span><div><p class="stat-label">Em aberto</p><p class="finance-metric-value">${formatMoney(pendingAmount)}</p></div></article>
     </div>
     ${financeTabs()}
     <section class="panel finance-chart-panel"><div class="finance-section-heading"><div><h2>Receitas e despesas</h2><p>${chartDescription}</p></div><div class="finance-chart-controls"><div class="finance-chart-modes" role="group" aria-label="Período do gráfico"><button class="finance-chart-mode ${financeChartMode === "annual" ? "is-active" : ""}" type="button" data-finance-chart-mode="annual" aria-pressed="${financeChartMode === "annual"}">Anual</button><button class="finance-chart-mode ${financeChartMode === "lifetime" ? "is-active" : ""}" type="button" data-finance-chart-mode="lifetime" aria-pressed="${financeChartMode === "lifetime"}">Desde o início</button></div>${financeChartMode === "annual" ? `<div class="finance-year-control"><button class="small-icon-button" type="button" data-action="finance-year" data-step="-1" aria-label="Ano anterior">‹</button><strong>${financeYear}</strong><button class="small-icon-button" type="button" data-action="finance-year" data-step="1" aria-label="Próximo ano">›</button></div>` : ""}</div></div>${hasChartData ? chart : `<div class="finance-chart-empty">${chart}<p>Registre suas movimentações para ver a evolução ao longo do tempo.</p></div>`}</section>
     <div class="finance-category-grid">${financeCategoryChart(monthItems, "income", "De onde vem")}${financeCategoryChart(monthItems, "expense", "Para onde vai")}</div>
     <section class="panel finance-expenses-panel"><div class="finance-section-heading"><div><h2>Despesas do mês</h2><p>${escapeHTML(monthLabel)} · ${monthlyExpenses.length} ${monthlyExpenses.length === 1 ? "movimentação" : "movimentações"} · ${paidExpenseCount} pagas</p></div><strong class="finance-expense-total">${formatMoney(totals.expense)}</strong></div>${monthlyExpenses.length ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>DATA</th><th>DESCRIÇÃO</th><th>CATEGORIA</th><th>VALOR</th><th>STATUS</th><th></th></tr></thead><tbody>${financeTransactionRows(monthlyExpenses.slice(0, 8))}</tbody></table></div>${monthlyExpenses.length > 8 ? `<button class="finance-more-button" type="button" data-finance-view="transactions">Ver todas as movimentações</button>` : ""}` : `<p class="finance-empty">Nenhuma despesa registrada neste mês.</p>`}</section>`;
+}
+
+function renderFinanceAccounts() {
+  const accounts = state.accounts.map((account) => {
+    const transactionCount = state.transactions.filter((item) => item.accountId === account.id).length;
+    return `<article class="finance-account-card"><div class="finance-account-info"><span class="finance-metric-icon">${icon("wallet")}</span><div><h2>${escapeHTML(account.name)}</h2><p>${escapeHTML(account.type)}</p><small>${account.bank ? escapeHTML(account.bank) : "Banco não informado"} · ${transactionCount} ${transactionCount === 1 ? "lançamento" : "lançamentos"}</small></div></div><div class="finance-account-actions"><button class="small-icon-button" type="button" data-action="edit-finance-account" data-id="${escapeAttr(account.id)}" aria-label="Editar ${escapeAttr(account.name)}" title="Editar conta">${icon("edit")}</button><button class="small-icon-button" type="button" data-action="delete-finance-account" data-id="${escapeAttr(account.id)}" aria-label="Excluir ${escapeAttr(account.name)}" title="Excluir conta" ${state.accounts.length <= 1 ? "disabled" : ""}>${icon("trash")}</button></div></article>`;
+  }).join("");
+  return `${financeTabs()}<section class="panel finance-account-panel"><div class="finance-section-heading"><div><h2>Suas contas</h2><p>Organize lançamentos por banco ou conta.</p></div><button class="button button-primary" type="button" data-action="add-finance-account">${icon("plus")} Nova conta</button></div><div class="finance-account-list">${accounts}</div></section>`;
 }
 
 function renderFinances() {
@@ -1273,10 +1551,13 @@ function renderFinances() {
   return `
     ${pageHeading("SEU DINHEIRO, COM MAIS CLAREZA", "Finanças", "Acompanhe suas entradas, despesas e planos em um só lugar.", emptyAction("Nova movimentação", "add-finance"))}
     <div class="finance-page">
+      ${financeAccountFilter()}
       ${financeView === "transactions"
         ? `${financeTabs()}<section class="panel finance-expenses-panel"><div class="finance-section-heading"><div><h2>Todas as movimentações</h2><p>Entradas, despesas e pagamentos registrados</p></div><span class="tag">${transactions.length} ${transactions.length === 1 ? "registro" : "registros"}</span></div>${transactions.length ? `<div class="table-wrap"><table class="data-table"><thead><tr><th>DATA</th><th>DESCRIÇÃO</th><th>CATEGORIA</th><th>VALOR</th><th>STATUS</th><th></th></tr></thead><tbody>${financeTransactionRows(transactions)}</tbody></table></div>` : `<p class="finance-empty">Registre uma entrada ou despesa para iniciar seu histórico.</p>`}</section>`
         : financeView === "categories"
           ? `${financeTabs()}<section class="finance-category-page-heading"><div><h2>Categorias de ${escapeHTML(financeMonthLabel(financeYear, financeMonth))}</h2><p>Veja como suas entradas e despesas se distribuem.</p></div><div class="finance-month-select"><button class="small-icon-button" type="button" data-action="finance-month-shift" data-step="-1" aria-label="Mês anterior">‹</button><button type="button" data-finance-month="${financeMonth}">${escapeHTML(financeMonthLabel(financeYear, financeMonth, { month: "long", year: "numeric" }))}</button><button class="small-icon-button" type="button" data-action="finance-month-shift" data-step="1" aria-label="Próximo mês">›</button></div></section><div class="finance-category-grid finance-category-grid--page">${financeCategoryChart(monthItems, "income", "De onde vem")}${financeCategoryChart(monthItems, "expense", "Para onde vai")}</div>`
+          : financeView === "accounts"
+            ? renderFinanceAccounts()
           : renderFinanceOverview(monthItems)}
     </div>`;
 }
@@ -1290,14 +1571,21 @@ function renderGoals() {
     }).join("")}</div>` : emptyState("target", "O que você quer realizar?", "Uma meta pode ser uma viagem, um curso, uma reserva ou qualquer plano que seja seu.", emptyAction("Criar minha primeira meta", "add-goal"))}`;
 }
 
-const MOODS = ["😌", "🙂", "😐", "😔", "😣"];
+const MOODS = [
+  { emoji: "😌", label: "Calmo" },
+  { emoji: "🙂", label: "Feliz" },
+  { emoji: "😐", label: "Neutro" },
+  { emoji: "😔", label: "Triste" },
+  { emoji: "😣", label: "Desconfortável" },
+];
 
 function renderJournal() {
   const entries = [...state.entries].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  const journalPrivacy = "Só você tem acesso a estas palavras na sua conta.";
   return `
     ${pageHeading("UM ESPAÇO SEU", "Diário", "Escreva sem se preocupar com formato ou frequência.", "")}
-    <section class="panel journal-composer"><div class="panel-heading"><div><h2>Como você está hoje?</h2><p class="panel-subtitle">Só você tem acesso a estas palavras neste aparelho.</p></div><span>${icon("lock")}</span></div>
-      <form data-form="entry"><textarea name="content" id="journal-text" placeholder="Pode começar com uma frase, uma ideia ou um agradecimento..." required maxlength="3000"></textarea><div class="mood-row"><div class="mood-options" aria-label="Como você está se sentindo?">${MOODS.map((mood) => `<button type="button" class="mood-button ${selectedMood === mood ? "is-active" : ""}" data-mood="${mood}" aria-label="Humor ${mood}" aria-pressed="${selectedMood === mood}">${mood}</button>`).join("")}</div><button class="button button-primary" type="submit">Guardar registro</button></div></form>
+    <section class="panel journal-composer"><div class="panel-heading"><div><h2>Como você está hoje?</h2><p class="panel-subtitle">${journalPrivacy}</p></div><span>${icon("lock")}</span></div>
+      <form data-form="entry"><textarea name="content" id="journal-text" placeholder="Pode começar com uma frase, uma ideia ou um agradecimento..." required maxlength="3000"></textarea><div class="mood-row"><div class="mood-options" aria-label="Como você está se sentindo?">${sortAlphabetically(MOODS, (mood) => mood.label).map(({ emoji, label }) => `<button type="button" class="mood-button ${selectedMood === emoji ? "is-active" : ""}" data-mood="${emoji}" aria-label="Humor: ${label}" title="${label}" aria-pressed="${selectedMood === emoji}">${emoji}</button>`).join("")}</div><button class="button button-primary" type="submit">Guardar registro</button></div></form>
     </section>
     <section class="panel"><div class="panel-heading"><div><h2>Suas anotações</h2><p class="panel-subtitle">${entries.length} ${entries.length === 1 ? "registro" : "registros"}</p></div></div>${entries.length ? `<div class="entry-list">${entries.map((entry) => `<article class="entry-card"><div class="entry-top"><span><span class="entry-mood">${escapeHTML(entry.mood || "🙂")}</span>${formatDate(entry.date, { weekday: "long", day: "numeric", month: "long", year: "numeric" })}</span><span><button class="small-icon-button" data-action="edit-entry" data-id="${escapeAttr(entry.id)}" aria-label="Editar anotação">${icon("edit")}</button><button class="small-icon-button" data-action="delete-entry" data-id="${escapeAttr(entry.id)}" aria-label="Excluir anotação">${icon("trash")}</button></span></div><p class="entry-content">${escapeHTML(entry.content)}</p></article>`).join("")}</div>` : `<p class="empty-inline">Seus registros aparecerão aqui quando você escrever.</p>`}</section>`;
 }
@@ -1313,14 +1601,15 @@ function renderFinanceCategorySettings(type, label) {
 }
 
 function renderSettings() {
+  const syncStatus = stateRepository.getSyncStatus();
   return `
-    ${pageHeading("VOCÊ NO CONTROLE", "Dados e ajustes", "Escolha como usar seu espaço e cuide das suas informações.", "")}
+    ${pageHeading("VOCÊ NO CONTROLE", "Dados e ajustes", "Gerencie os dados, categorias e preferências da sua conta.", "")}
     <div class="settings-grid">
-      <section class="settings-card"><h2>Seus dados, no seu aparelho</h2><p>As informações ficam armazenadas neste navegador e não são enviadas a um servidor. Se limpar os dados do navegador ou trocar de aparelho, use uma cópia de segurança para restaurá-las.</p><div class="storage-indicator"><span></span>Armazenamento local ativo</div><div class="settings-actions" style="margin-top:17px"><button class="button button-primary" data-action="export">${icon("download")} Baixar cópia de segurança</button><button class="button button-secondary" data-action="import">${icon("upload")} Restaurar cópia</button></div></section>
+      <section class="settings-card"><h2>Sincronização</h2><div class="storage-indicator" data-sync-status="${syncStatus}" role="status" aria-live="polite"><span aria-hidden="true"></span><span data-sync-message>${SYNC_STATUS_MESSAGES[syncStatus]}</span></div></section>
+      <section class="settings-card"><h2>Cópia de segurança</h2><p>Baixe seus dados ou restaure uma cópia neste espaço. Restaurar substitui os dados atuais da sua conta.</p><div class="settings-actions"><button class="button button-primary" data-action="export">${icon("download")} Baixar cópia de segurança</button><button class="button button-secondary" data-action="import">${icon("upload")} Restaurar cópia</button></div></section>
       <section class="settings-card finance-category-settings"><h2>Categorias financeiras</h2><p>Escolha uma sugestão ao registrar movimentações ou crie categorias personalizadas para entradas e despesas.</p><div class="finance-category-settings-grid">${renderFinanceCategorySettings("income", "Categorias de entrada")}${renderFinanceCategorySettings("expense", "Categorias de despesa")}</div></section>
-      <section class="settings-card"><h2>Preferências de aparência</h2><p>Escolha uma aparência confortável para o seu dia a dia. A preferência fica salva neste aparelho.</p><div class="settings-actions"><button class="button button-secondary" data-action="theme">${icon(state.theme === "dark" ? "sun" : "moon")} Usar tema ${state.theme === "dark" ? "claro" : "escuro"}</button></div></section>
-      <section class="settings-card"><h2>Recomeçar do zero</h2><p>Isso remove tarefas, hábitos, registros financeiros, metas e anotações deste navegador. Esta ação não pode ser desfeita.</p><div class="settings-actions"><button class="button button-danger" data-action="reset">Apagar todos os meus dados</button></div></section>
-      <section class="settings-card"><h2>Sobre este espaço</h2><p>Uma ferramenta pessoal e simples para conectar seus planos do dia, hábitos, finanças e objetivos sem depender de uma conta.</p><p style="margin-bottom:0">Versão 1.0 · Seus dados permanecem sob seu controle.</p></section>
+      <section class="settings-card"><h2>Preferências de aparência</h2><p>Escolha uma aparência confortável para o seu dia a dia. A preferência fica salva na sua conta.</p><div class="settings-actions"><button class="button button-secondary" data-action="theme">${icon(state.theme === "dark" ? "sun" : "moon")} Usar tema ${state.theme === "dark" ? "claro" : "escuro"}</button></div></section>
+      <section class="settings-card"><h2>Recomeçar do zero</h2><p>Isso remove todos os registros e configurações salvos na sua conta. Esta ação não pode ser desfeita.</p><div class="settings-actions"><button class="button button-danger" data-action="reset">Apagar todos os meus dados</button></div></section>
     </div>`;
 }
 
@@ -1331,7 +1620,12 @@ function taskFields(task = null, defaults = {}) {
     ? recurrence ? task.endDate || "" : taskEndDate(task)
     : defaults.endDate || startDate;
   const weekdays = recurrence?.weekdays || [];
-  const weekdayOptions = [[1, "Seg"], [2, "Ter"], [3, "Qua"], [4, "Qui"], [5, "Sex"], [6, "Sáb"], [7, "Dom"]];
+  const weekdayOptions = sortAlphabetically([[1, "Seg"], [2, "Ter"], [3, "Qua"], [4, "Qui"], [5, "Sex"], [6, "Sáb"], [7, "Dom"]], ([, label]) => label);
+  const taskFrequencies = sortAlphabetically([
+    ["daily", "Diariamente"],
+    ["monthly", "Mensalmente"],
+    ["weekly", "Semanalmente"],
+  ], ([, label]) => label);
   return `
     <div class="task-primary-fields">
       <input id="task-title" name="title" maxlength="120" required autofocus value="${escapeAttr(task?.title || "")}" placeholder="Nome da tarefa" aria-label="Nome da tarefa">
@@ -1340,7 +1634,7 @@ function taskFields(task = null, defaults = {}) {
     <section class="task-recurrence">
       <div class="task-recurrence-heading"><span class="task-detail-icon">${icon("calendar")}</span><span class="task-detail-label">Repetir</span><button class="task-recurrence-switch" type="button" role="switch" aria-checked="${Boolean(recurrence)}" aria-label="Repetir tarefa" data-action="toggle-recurrence"><span></span></button><input type="hidden" name="recurrenceEnabled" value="${recurrence ? "true" : ""}"></div>
       <div class="task-recurrence-options" ${recurrence ? "" : "hidden"}>
-        <label class="task-recurrence-field"><span>Frequência</span><select name="recurrenceFrequency" ${recurrence ? "" : "disabled"}><option value="daily" ${recurrence?.frequency === "daily" ? "selected" : ""}>Diariamente</option><option value="weekly" ${recurrence?.frequency === "weekly" ? "selected" : ""}>Semanalmente</option><option value="monthly" ${recurrence?.frequency === "monthly" ? "selected" : ""}>Mensalmente</option></select></label>
+        <label class="task-recurrence-field"><span>Frequência</span><select name="recurrenceFrequency" ${recurrence ? "" : "disabled"}>${taskFrequencies.map(([value, label]) => `<option value="${value}" ${recurrence?.frequency === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
         <fieldset class="task-weekday-options" ${recurrence?.frequency === "weekly" ? "" : "hidden"} ${recurrence ? "" : "disabled"}><legend>Repetir nos dias</legend><div>${weekdayOptions.map(([day, label]) => `<button class="task-weekday-button" type="button" data-recurrence-day="${day}" aria-pressed="${weekdays.includes(day)}" ${recurrence?.frequency === "weekly" ? "" : "disabled"}>${label}</button>`).join("")}</div></fieldset>
         <p class="task-recurrence-hint">A repetição termina na data de fim em Data. Sem data de fim, continua indefinidamente.</p>
       </div>
@@ -1349,8 +1643,8 @@ function taskFields(task = null, defaults = {}) {
       <div class="task-detail-row task-date-row"><span class="task-detail-icon">${icon("calendar")}</span><span class="task-detail-label">Data</span><div class="task-detail-values"><label><span class="visually-hidden">Data de início</span><input id="task-date" name="date" type="date" value="${escapeAttr(startDate)}"></label><span class="task-date-separator">até</span><label><span class="visually-hidden">Data de fim</span><input id="task-end-date" name="endDate" type="date" value="${escapeAttr(endDate)}"></label></div></div>
       <div class="task-detail-row"><span class="task-detail-icon">${icon("calendar")}</span><span class="task-detail-label">Horário</span><div class="task-detail-values task-time-values"><div class="task-time-input"><span class="visually-hidden">Horário de início</span><input id="task-time-hour" class="task-time-part" data-time-part="hour" data-time-field="time" type="text" inputmode="numeric" maxlength="2" placeholder="HH" aria-label="Hora de início"><span aria-hidden="true">:</span><input id="task-time-minute" class="task-time-part" data-time-part="minute" data-time-field="time" type="text" inputmode="numeric" maxlength="2" placeholder="MM" aria-label="Minutos de início"><input id="task-time" name="time" type="hidden" value="${escapeAttr(task ? task.time || "" : defaults.time || "")}"></div><span class="task-time-separator">–</span><div class="task-time-input"><span class="visually-hidden">Horário de fim</span><input id="task-end-time-hour" class="task-time-part" data-time-part="hour" data-time-field="endTime" type="text" inputmode="numeric" maxlength="2" placeholder="HH" aria-label="Hora de fim"><span aria-hidden="true">:</span><input id="task-end-time-minute" class="task-time-part" data-time-part="minute" data-time-field="endTime" type="text" inputmode="numeric" maxlength="2" placeholder="MM" aria-label="Minutos de fim"><input id="task-end-time" name="endTime" type="hidden" value="${escapeAttr(task?.endTime || "")}"></div></div></div>
     </section>
-    <div class="task-detail-row task-select-row"><span class="task-detail-icon">${icon("circle")}</span><label class="task-detail-label" for="task-area">Área</label><select id="task-area" name="area">${AREAS.map((area) => `<option ${normalizeTaskArea(task?.area) === area ? "selected" : ""}>${area}</option>`).join("")}</select></div>
-    <div class="task-detail-row task-select-row"><span class="task-detail-icon">${icon("flag")}</span><label class="task-detail-label" for="task-priority">Prioridade</label><select id="task-priority" name="priority">${PRIORITIES.map((item) => `<option ${normalizeTaskPriority(task?.priority) === item ? "selected" : ""}>${item}</option>`).join("")}</select></div>
+    <div class="task-detail-row task-select-row"><span class="task-detail-icon">${icon("circle")}</span><label class="task-detail-label" for="task-area">Área</label><select id="task-area" name="area">${sortAlphabetically(AREAS).map((area) => `<option ${normalizeTaskArea(task?.area) === area ? "selected" : ""}>${area}</option>`).join("")}</select></div>
+    <div class="task-detail-row task-select-row"><span class="task-detail-icon">${icon("flag")}</span><label class="task-detail-label" for="task-priority">Prioridade</label><select id="task-priority" name="priority">${sortAlphabetically(PRIORITIES).map((item) => `<option ${normalizeTaskPriority(task?.priority) === item ? "selected" : ""}>${item}</option>`).join("")}</select></div>
     <p class="task-form-hint">Sem horário, a tarefa fica como atividade do dia todo.</p>
     <div class="modal-actions task-modal-actions">${task ? `<button type="button" class="task-delete-button" data-action="delete-task" data-id="${escapeAttr(task.id)}" aria-label="Excluir tarefa">${icon("trash")}</button>` : `<span></span>`}<div><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">Salvar</button></div></div>
     <input type="hidden" name="id" value="${escapeAttr(task?.id || "")}">
@@ -1359,14 +1653,30 @@ function taskFields(task = null, defaults = {}) {
 
 function showModal(title, formType, formFields, id = "") {
   const modal = document.querySelector("#modal");
-  document.querySelector("#modal-content").innerHTML = `<div class="modal-header"><h2>${title}</h2><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button></div><form class="modal-form ${formType === "task" ? "task-form" : ""}" data-form="${formType}" ${id ? `data-id="${escapeAttr(id)}"` : ""}>${formFields}</form>`;
+  document.querySelector("#modal-content").innerHTML = `<div class="modal-header"><h2>${title}</h2><button class="modal-close" type="button" data-action="close-modal" aria-label="Fechar">×</button></div><form class="modal-form ${formType === "task" ? "task-form" : ""} ${formType === "appointment" ? "appointment-form" : ""}" data-form="${formType}" ${id ? `data-id="${escapeAttr(id)}"` : ""}>${formFields}</form>`;
   const taskForm = modal.querySelector('[data-form="task"]');
+  const appointmentForm = modal.querySelector('[data-form="appointment"]');
   const financeForm = modal.querySelector('[data-form="finance"]');
-  const titleInput = modal.querySelector('[data-form="task"] [name="title"], [data-form="habit"] [name="title"]');
+  const titleInputs = modal.querySelectorAll('[name="title"], [data-form="finance-account"] [name="name"]');
   modal.classList.toggle("modal-task", Boolean(taskForm));
-  titleInput?.addEventListener("blur", () => {
-    titleInput.value = capitalizeTaskTitle(titleInput.value);
+  titleInputs.forEach((titleInput) => {
+    titleInput.addEventListener("blur", () => {
+      titleInput.value = capitalizeTaskTitle(titleInput.value);
+    });
   });
+  const accountTypeSelect = modal.querySelector('[data-form="finance-account"] [name="type"]');
+  if (accountTypeSelect) {
+    const customTypeField = modal.querySelector("[data-account-custom-type-field]");
+    const customTypeInput = modal.querySelector('[data-form="finance-account"] [name="customType"]');
+    const updateAccountTypeField = () => {
+      const customTypeSelected = accountTypeSelect.value === "custom";
+      customTypeField.hidden = !customTypeSelected;
+      customTypeInput.disabled = !customTypeSelected;
+      customTypeInput.required = customTypeSelected;
+    };
+    accountTypeSelect.addEventListener("change", updateAccountTypeField);
+    updateAccountTypeField();
+  }
   if (taskForm) {
     const startDateInput = taskForm.querySelector('[name="date"]');
     const endDateInput = taskForm.querySelector('[name="endDate"]');
@@ -1544,6 +1854,18 @@ function showModal(title, formType, formFields, id = "") {
     updateRecurrenceFields(recurrenceEnabled.value === "true");
     updateSuggestedEndTime();
     autoSizeDescription();
+  } else if (appointmentForm) {
+    const startTimeInput = appointmentForm.querySelector('[name="time"]');
+    const endTimeInput = appointmentForm.querySelector('[name="endTime"]');
+    const validateAppointmentTimes = () => {
+      const missingStart = Boolean(endTimeInput.value && !startTimeInput.value);
+      const invalidEnd = Boolean(endTimeInput.value && startTimeInput.value && endTimeInput.value <= startTimeInput.value);
+      startTimeInput.setCustomValidity(missingStart ? "Informe o início para definir o horário de término." : "");
+      endTimeInput.setCustomValidity(invalidEnd ? "O término precisa ser depois do horário de início." : "");
+    };
+    startTimeInput.addEventListener("input", validateAppointmentTimes);
+    endTimeInput.addEventListener("input", validateAppointmentTimes);
+    validateAppointmentTimes();
   } else if (financeForm) {
     const typeSelect = financeForm.querySelector('[name="type"]');
     const categorySelect = financeForm.querySelector('[name="category"]');
@@ -1654,15 +1976,45 @@ function showConfirmModal({ title, message, confirmLabel, action, id = "", type 
   window.setTimeout(() => modal.querySelector('[data-action="close-confirm-modal"]')?.focus(), 0);
 }
 
+function showDeleteFinanceAccountPrompt(account) {
+  const targets = sortAlphabetically(state.accounts.filter((item) => item.id !== account.id), (item) => item.name);
+  if (!targets.length) {
+    notify("Crie outra conta antes de excluir esta conta.");
+    return;
+  }
+  const transactionCount = state.transactions.filter((item) => item.accountId === account.id).length;
+  const modal = document.querySelector("#confirm-modal");
+  modal.innerHTML = `<div class="modal-header"><h2 id="confirm-modal-title">Excluir conta?</h2><button class="modal-close" type="button" data-action="close-confirm-modal" aria-label="Fechar">×</button></div><div class="modal-form modal-confirmation-content"><p>Os ${transactionCount} lançamentos de <strong>${escapeHTML(account.name)}</strong> serão transferidos para a conta escolhida.</p><label class="form-field"><span>Transferir lançamentos para</span><select id="finance-account-transfer" required>${targets.map((target) => `<option value="${escapeAttr(target.id)}">${escapeHTML(target.name)} · ${escapeHTML(target.type)}${target.bank ? ` · ${escapeHTML(target.bank)}` : ""}</option>`).join("")}</select></label><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-confirm-modal">Cancelar</button><button type="button" class="button button-danger" data-action="confirm-delete-finance-account" data-id="${escapeAttr(account.id)}">Excluir conta</button></div></div>`;
+  modal.showModal();
+  window.setTimeout(() => modal.querySelector("#finance-account-transfer")?.focus(), 0);
+}
+
 function closeConfirmModal() {
   const modal = document.querySelector("#confirm-modal");
   if (modal.open) modal.close();
-  pendingImportData = null;
 }
 
 function openTaskModal(id = "", defaults = {}) {
   const task = getTaskById(id);
   showModal(task ? "Editar tarefa" : "Nova tarefa", "task", taskFields(task, defaults));
+}
+
+function appointmentFields(appointment = null, defaults = {}) {
+  const monthDate = plannerDate.slice(0, 7) === TODAY.slice(0, 7) ? TODAY : `${plannerDate.slice(0, 7)}-01`;
+  const date = appointment?.date || defaults.date || (plannerView === "month" ? monthDate : plannerDate) || TODAY;
+  return `<div class="appointment-kind-label"><span class="appointment-kind-icon">${icon("calendar")}</span><div><strong>Compromisso</strong><small>Um evento para você comparecer. Ele aparece somente no calendário.</small></div></div>
+    <div class="form-field"><label for="appointment-title">Nome do compromisso</label><input id="appointment-title" name="title" maxlength="120" required autofocus value="${escapeAttr(appointment?.title || "")}" placeholder="Ex.: Consulta médica"></div>
+    <div class="form-field"><label for="appointment-description">Descrição (opcional)</label><textarea id="appointment-description" name="description" maxlength="500" rows="3" placeholder="Local, informações ou observações">${escapeHTML(appointment?.description || "")}</textarea></div>
+    <div class="form-grid"><div class="form-field"><label for="appointment-date">Data</label><input id="appointment-date" name="date" type="date" required value="${escapeAttr(date)}"></div><div class="form-field"><label for="appointment-time">Horário de início (opcional)</label><input id="appointment-time" name="time" type="time" value="${escapeAttr(appointment?.time || defaults.time || "")}"></div></div>
+    <div class="form-field"><label for="appointment-end-time">Horário de término (opcional)</label><input id="appointment-end-time" name="endTime" type="time" value="${escapeAttr(appointment?.endTime || "")}"><span class="form-hint">Se informar o término, informe também o início. Para eventos sem horário, deixe ambos em branco.</span></div>
+    <input type="hidden" name="id" value="${escapeAttr(appointment?.id || "")}">
+    <div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button>${appointment ? `<button type="button" class="button button-danger" data-action="delete-appointment" data-id="${escapeAttr(appointment.id)}">Excluir</button>` : ""}<button class="button button-primary" type="submit">${appointment ? "Salvar alterações" : "Criar compromisso"}</button></div>`;
+}
+
+function openAppointmentModal(id = "", defaults = {}) {
+  const appointment = state.appointments.find((item) => item.id === id);
+  if (id && !appointment) return;
+  showModal(appointment ? "Editar compromisso" : "Novo compromisso", "appointment", appointmentFields(appointment, defaults), id);
 }
 
 function financeCategoryOptions(type) {
@@ -1671,20 +2023,26 @@ function financeCategoryOptions(type) {
 }
 
 function financeRecurrenceFields() {
-  const weekdays = [[1, "Seg"], [2, "Ter"], [3, "Qua"], [4, "Qui"], [5, "Sex"], [6, "Sáb"], [7, "Dom"]];
-  const months = Array.from({ length: 12 }, (_, index) => {
+  const weekdays = sortAlphabetically([[1, "Seg"], [2, "Ter"], [3, "Qua"], [4, "Qui"], [5, "Sex"], [6, "Sáb"], [7, "Dom"]], ([, label]) => label);
+  const months = sortAlphabetically(Array.from({ length: 12 }, (_, index) => {
     const month = String(index + 1).padStart(2, "0");
     const label = financeMonthLabel("2000", month, { month: "long" });
-    return `<option value="${index + 1}" ${Number(TODAY.slice(5, 7)) === index + 1 ? "selected" : ""}>${escapeHTML(label)}</option>`;
-  }).join("");
+    return { value: index + 1, label };
+  }), (month) => month.label).map(({ value, label }) => `<option value="${value}" ${Number(TODAY.slice(5, 7)) === value ? "selected" : ""}>${escapeHTML(label)}</option>`).join("");
   const days = Array.from({ length: 31 }, (_, index) => {
     const day = index + 1;
     return `<option value="${day}" ${Number(TODAY.slice(8, 10)) === day ? "selected" : ""}>${day}</option>`;
   }).join("");
+  const financeFrequencies = sortAlphabetically([
+    ["yearly", "Anualmente"],
+    ["monthly", "Mensalmente"],
+    ["biweekly", "Quinzenalmente (a cada 15 dias)"],
+    ["weekly", "Semanalmente"],
+  ], ([, label]) => label);
   return `<section class="task-recurrence finance-recurrence">
     <div class="task-recurrence-heading"><span class="task-detail-icon">${icon("calendar")}</span><span class="task-detail-label">Repetir movimentação</span><button class="task-recurrence-switch" type="button" role="switch" aria-checked="false" aria-label="Repetir movimentação" data-action="toggle-finance-recurrence"><span></span></button><input type="hidden" name="recurrenceEnabled"></div>
     <div class="task-recurrence-options" data-finance-recurrence-options hidden>
-      <label class="task-recurrence-field"><span>Frequência</span><select name="recurrenceFrequency" disabled><option value="weekly">Semanalmente</option><option value="biweekly">Quinzenalmente (a cada 15 dias)</option><option value="monthly" selected>Mensalmente</option><option value="yearly">Anualmente</option></select></label>
+      <label class="task-recurrence-field"><span>Frequência</span><select name="recurrenceFrequency" disabled>${financeFrequencies.map(([value, label]) => `<option value="${value}" ${value === "monthly" ? "selected" : ""}>${label}</option>`).join("")}</select></label>
       <fieldset class="task-weekday-options" data-finance-weekdays hidden disabled><legend>Repetir nos dias</legend><div>${weekdays.map(([day, label]) => `<button class="task-weekday-button" type="button" data-finance-recurrence-day="${day}" aria-pressed="${weekdayForFinanceDate(TODAY) === day}" disabled>${label}</button>`).join("")}</div></fieldset>
       <p class="task-recurrence-hint" data-finance-biweekly-hint hidden>A próxima ocorrência será 15 dias após a data inicial, repetindo a cada 15 dias.</p>
       <label class="task-recurrence-field" data-finance-monthly-fields hidden><span>Dia do mês</span><select name="recurrenceDayOfMonth" disabled>${days}</select></label>
@@ -1703,11 +2061,29 @@ function openModalFor(action, id = "", defaults = {}) {
   if (action === "add-task") return openTaskModal();
   if (action === "add-planner-task") return openTaskModal("", defaults);
   if (action === "edit-task") return openTaskModal(id);
+  if (action === "add-appointment") return openAppointmentModal("", defaults);
+  if (action === "edit-appointment") return openAppointmentModal(id);
   if (action === "add-habit") {
     return showModal("Novo hábito", "habit", `<div class="form-field"><label for="habit-title">Qual hábito quer acompanhar?</label><input id="habit-title" name="title" maxlength="80" required placeholder="Ex.: ler por 15 minutos"></div><div class="form-field"><label for="habit-emoji">Símbolo (emoji)</label><input id="habit-emoji" name="emoji" maxlength="4" value="✦"></div><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">Criar hábito</button></div>`);
   }
   if (action === "add-finance") {
-    return showModal("Nova movimentação", "finance", `<div class="form-field"><label for="finance-title">Descrição</label><input id="finance-title" name="title" maxlength="100" required placeholder="Ex.: mercado, salário, transporte"></div><div class="form-grid"><div class="form-field"><label for="finance-type">Tipo</label><select id="finance-type" name="type"><option value="expense">Saída</option><option value="income">Entrada</option></select></div><div class="form-field"><label for="finance-amount">Valor (R$)</label><input id="finance-amount" name="amount" type="number" min="0.01" step="0.01" required placeholder="0,00"></div></div><div class="form-grid"><div class="form-field"><label for="finance-date">Data</label><input id="finance-date" name="date" type="date" value="${TODAY}"></div><div class="form-field"><label for="finance-category">Categoria</label><select id="finance-category" name="category" required>${financeCategoryOptions("expense")}</select></div></div>${financeRecurrenceFields()}<p class="form-hint">As categorias podem ser personalizadas em Dados e ajustes.</p><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">Salvar movimentação</button></div>`);
+    const selectedAccountId = financeAccountId !== "all" && getFinanceAccount(financeAccountId)
+      ? financeAccountId
+      : defaultFinanceAccountId();
+    const accountOptions = sortAlphabetically(state.accounts, (account) => account.name).map((account) => `<option value="${escapeAttr(account.id)}" ${account.id === selectedAccountId ? "selected" : ""}>${escapeHTML(account.name)} · ${escapeHTML(account.type)}${account.bank ? ` · ${escapeHTML(account.bank)}` : ""}</option>`).join("");
+    return showModal("Nova movimentação", "finance", `<div class="form-field"><label for="finance-title">Descrição</label><input id="finance-title" name="title" maxlength="100" required placeholder="Ex.: mercado, salário, transporte"></div><div class="form-grid"><div class="form-field"><label for="finance-type">Tipo</label><select id="finance-type" name="type"><option value="income">Entrada</option><option value="expense">Saída</option></select></div><div class="form-field"><label for="finance-amount">Valor (R$)</label><input id="finance-amount" name="amount" type="number" min="0.01" step="0.01" required placeholder="0,00"></div></div><div class="form-grid"><div class="form-field"><label for="finance-date">Data</label><input id="finance-date" name="date" type="date" value="${TODAY}"></div><div class="form-field"><label for="finance-category">Categoria</label><select id="finance-category" name="category" required>${financeCategoryOptions("expense")}</select></div></div><div class="form-field"><label for="finance-account">Conta</label><select id="finance-account" name="accountId" required>${accountOptions}</select></div>${financeRecurrenceFields()}<p class="form-hint">As categorias podem ser personalizadas em Dados e ajustes.</p><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">Salvar movimentação</button></div>`);
+  }
+  if (action === "add-finance-account" || action === "edit-finance-account") {
+    const account = action === "edit-finance-account" ? getFinanceAccount(id) : null;
+    if (action === "edit-finance-account" && !account) return;
+    const isEditing = Boolean(account);
+    const accountTypeIsCustom = Boolean(account?.type && !FINANCE_ACCOUNT_TYPES.includes(account.type));
+    const accountTypeOptions = sortAlphabetically([
+      ...FINANCE_ACCOUNT_TYPES.map((type) => ({ value: type, label: type })),
+      { value: "custom", label: "Outro tipo (personalizado)" },
+    ], (option) => option.label);
+    const typeOptions = accountTypeOptions.map(({ value, label }) => `<option value="${escapeAttr(value)}" ${value === (accountTypeIsCustom ? "custom" : account?.type) ? "selected" : ""}>${escapeHTML(label)}</option>`).join("");
+    return showModal(isEditing ? "Editar conta" : "Nova conta", "finance-account", `<div class="form-field"><label for="finance-account-name">Nome da conta</label><input id="finance-account-name" name="name" maxlength="60" required value="${escapeAttr(account?.name || "")}" placeholder="Ex.: Conta principal"></div><div class="form-field"><label for="finance-account-type">Tipo da conta</label><select id="finance-account-type" name="type" required>${typeOptions}</select></div><div class="form-field finance-account-custom-type" data-account-custom-type-field ${accountTypeIsCustom ? "" : "hidden"}><label for="finance-account-custom-type">Nome do tipo personalizado</label><input id="finance-account-custom-type" name="customType" maxlength="60" value="${accountTypeIsCustom ? escapeAttr(account.type) : ""}" ${accountTypeIsCustom ? "required" : ""} placeholder="Ex.: Conta digital"></div><div class="form-field"><label for="finance-account-bank">Banco (opcional)</label><input id="finance-account-bank" name="bank" maxlength="60" value="${escapeAttr(account?.bank || "")}" placeholder="Ex.: Banco do Brasil"></div><input type="hidden" name="id" value="${escapeAttr(account?.id || "")}"><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">${isEditing ? "Salvar alterações" : "Criar conta"}</button></div>`);
   }
   if (action === "add-finance-category") {
     const type = defaults.type === "income" ? "income" : "expense";
@@ -1721,7 +2097,7 @@ function openModalFor(action, id = "", defaults = {}) {
     const entry = state.entries.find((item) => item.id === id);
     if (!entry) return;
     selectedMood = entry.mood || "🙂";
-    return showModal("Editar anotação", "edit-entry", `<div class="form-field"><label for="entry-content">Sua anotação</label><textarea id="entry-content" name="content" maxlength="3000" required>${escapeHTML(entry.content)}</textarea></div><div class="form-field"><label for="entry-date">Data</label><input id="entry-date" name="date" type="date" value="${escapeAttr(entry.date || TODAY)}"></div><div class="form-field"><label for="entry-mood">Como você estava se sentindo?</label><select id="entry-mood" name="mood">${MOODS.map((mood) => `<option ${mood === (entry.mood || "🙂") ? "selected" : ""}>${mood}</option>`).join("")}</select></div><input type="hidden" name="id" value="${escapeAttr(id)}"><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">Salvar alterações</button></div>`, id);
+    return showModal("Editar anotação", "edit-entry", `<div class="form-field"><label for="entry-content">Sua anotação</label><textarea id="entry-content" name="content" maxlength="3000" required>${escapeHTML(entry.content)}</textarea></div><div class="form-field"><label for="entry-date">Data</label><input id="entry-date" name="date" type="date" value="${escapeAttr(entry.date || TODAY)}"></div><div class="form-field"><label for="entry-mood">Como você estava se sentindo?</label><select id="entry-mood" name="mood">${sortAlphabetically(MOODS, (mood) => mood.label).map(({ emoji, label }) => `<option value="${emoji}" ${emoji === (entry.mood || "🙂") ? "selected" : ""}>${label} ${emoji}</option>`).join("")}</select></div><input type="hidden" name="id" value="${escapeAttr(id)}"><div class="modal-actions"><button type="button" class="button button-secondary" data-action="close-modal">Cancelar</button><button class="button button-primary" type="submit">Salvar alterações</button></div>`, id);
   }
 }
 
@@ -1735,6 +2111,32 @@ function submitForm(form) {
     if (!persist()) { render(); return; }
     document.querySelector("#modal").close();
     render();
+  } else if (form.dataset.form === "appointment") {
+    const title = capitalizeTaskTitle(data.title);
+    if (!title || !data.date) {
+      notify("Informe o nome e a data do compromisso.");
+      return;
+    }
+    if (data.endTime && (!data.time || data.endTime <= data.time)) {
+      notify("O horário de término precisa ser depois do horário de início.");
+      return;
+    }
+    const appointment = {
+      id: data.id || makeId(),
+      title,
+      description: data.description.trim(),
+      date: data.date,
+      time: data.time || "",
+      endTime: data.endTime || "",
+    };
+    const existing = state.appointments.some((item) => item.id === appointment.id);
+    state.appointments = existing
+      ? state.appointments.map((item) => item.id === appointment.id ? appointment : item)
+      : [appointment, ...state.appointments];
+    if (!persist()) { render(); return; }
+    document.querySelector("#modal").close();
+    render();
+    notify(existing ? "Compromisso atualizado." : "Compromisso criado.");
   } else if (form.dataset.form === "habit") {
     state.habits.unshift({ id: makeId(), title: capitalizeTaskTitle(data.title), emoji: data.emoji.trim() || "✦", days: [] });
     if (!persist()) { render(); return; }
@@ -1742,6 +2144,10 @@ function submitForm(form) {
     render();
     notify("Hábito criado.");
   } else if (form.dataset.form === "finance") {
+    if (!getFinanceAccount(data.accountId)) {
+      notify("Selecione uma conta válida para a movimentação.");
+      return;
+    }
     if (!financeCategoryNames(data.type).includes(data.category)) {
       const categoryField = form.querySelector('[name="category"]');
       categoryField.setCustomValidity("Selecione uma categoria disponível para este tipo de movimentação.");
@@ -1764,11 +2170,12 @@ function submitForm(form) {
     }
     state.transactions.unshift(normalizeFinanceTransaction({
       id: makeId(),
-      title: data.title.trim(),
+      title: capitalizeTaskTitle(data.title),
       type: data.type,
       amount: Number(data.amount),
       date: data.date || "",
-      category: data.category,
+      category: capitalizeTaskTitle(data.category),
+      accountId: data.accountId,
       paid: data.type === "income",
       ...(recurrence ? { recurrence, paidOccurrences: [], excludedOccurrences: [] } : {}),
     }));
@@ -1776,9 +2183,36 @@ function submitForm(form) {
     document.querySelector("#modal").close();
     render();
     notify("Movimentação salva.");
+  } else if (form.dataset.form === "finance-account") {
+    const name = capitalizeTaskTitle(data.name);
+    const bank = capitalizeTaskTitle(data.bank || "");
+    const type = capitalizeTaskTitle(data.type === "custom" ? data.customType : data.type);
+    if (!name || !type) {
+      notify("Informe o nome e o tipo da conta.");
+      return;
+    }
+    if (type.length > 60) {
+      notify("O tipo da conta deve ter no máximo 60 caracteres.");
+      return;
+    }
+    if (state.accounts.some((account) => account.id !== data.id
+      && account.name.toLocaleLowerCase("pt-BR") === name.toLocaleLowerCase("pt-BR")
+      && account.bank.toLocaleLowerCase("pt-BR") === bank.toLocaleLowerCase("pt-BR"))) {
+      notify("Já existe uma conta com esse nome e banco.");
+      return;
+    }
+    if (data.id && getFinanceAccount(data.id)) {
+      state.accounts = state.accounts.map((account) => account.id === data.id ? { ...account, name, bank, type } : account);
+    } else {
+      state.accounts.push({ id: makeId(), name, bank, type });
+    }
+    if (!persist()) { render(); return; }
+    document.querySelector("#modal").close();
+    render();
+    notify(data.id ? "Conta atualizada." : "Conta criada.");
   } else if (form.dataset.form === "finance-category") {
     const type = data.type;
-    const category = data.title.trim();
+    const category = capitalizeTaskTitle(data.title);
     if (!["income", "expense"].includes(type) || !category) {
       notify("Informe um nome válido para a categoria.");
       return;
@@ -1793,7 +2227,7 @@ function submitForm(form) {
     render();
     notify("Categoria criada.");
   } else if (form.dataset.form === "goal") {
-    state.goals.push({ id: makeId(), title: data.title.trim(), current: Number(data.current) || 0, target: Number(data.target), deadline: data.deadline || "" });
+    state.goals.push({ id: makeId(), title: capitalizeTaskTitle(data.title), current: Number(data.current) || 0, target: Number(data.target), deadline: data.deadline || "" });
     if (!persist()) { render(); return; }
     document.querySelector("#modal").close();
     render();
@@ -1845,43 +2279,79 @@ function normalizeImportedData(parsed) {
   if (!parsed || collectionNames.some((key) => !Array.isArray(parsed[key]))) {
     throw new Error("O arquivo não parece ser uma cópia de segurança válida do Meu ritmo.");
   }
+  if (parsed.appointments !== undefined && !Array.isArray(parsed.appointments)) {
+    throw new Error("A seção de compromissos da cópia é inválida.");
+  }
+  if (parsed.accounts !== undefined && !Array.isArray(parsed.accounts)) {
+    throw new Error("A seção de contas da cópia é inválida.");
+  }
   const validItems = (key, requiredFields) => parsed[key].map((item) => {
-    if (!item || typeof item !== "object" || requiredFields.some((field) => typeof item[field] !== "string")) {
+    if (!item || typeof item !== "object" || requiredFields.some((field) => typeof item[field] !== "string" || !item[field])) {
       throw new Error(`Há um registro inválido na seção ${key}.`);
     }
     return item;
   });
+  const accounts = normalizeFinanceAccounts(parsed.accounts === undefined ? [] : validItems("accounts", ["id", "name"]));
+  const accountIds = new Set(accounts.map((account) => account.id));
   const transactions = validItems("transactions", ["id", "title"]).map((item) => {
     const amount = Number(item.amount);
-    if (!Number.isFinite(amount) || amount < 0 || !["income", "expense"].includes(item.type)) throw new Error("Há uma movimentação inválida na cópia.");
-    const category = typeof item.category === "string" && item.category.trim() ? item.category.trim() : "Geral";
-    const date = item.date || "";
-    const recurrence = normalizeFinanceRecurrence(item.recurrence, date);
-    if (item.recurrence && (!recurrence || (item.recurrence.endDate && recurrence.endDate !== item.recurrence.endDate))) {
-      throw new Error("Há uma recorrência inválida em uma movimentação da cópia.");
+    if (!Number.isFinite(amount) || amount < 0 || !["income", "expense"].includes(item.type)) {
+      throw new Error("Há uma movimentação inválida na cópia.");
     }
-    return normalizeFinanceTransaction({ ...item, amount, date, category, paid: Boolean(item.paid), ...(recurrence ? { recurrence } : {}) });
+    const date = item.date || "";
+    if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("Há uma data inválida em uma movimentação da cópia.");
+    const recurrence = normalizeFinanceRecurrence(item.recurrence, date);
+    if (item.recurrence && !recurrence) throw new Error("Há uma recorrência inválida em uma movimentação da cópia.");
+    return normalizeFinanceTransaction({
+      ...item,
+      amount,
+      date,
+      category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "Geral",
+      accountId: accountIds.has(item.accountId) ? item.accountId : accounts[0].id,
+      paid: Boolean(item.paid),
+      ...(recurrence ? { recurrence } : {}),
+    });
+  });
+  const tasks = validItems("tasks", ["id", "title"]).map((item) => {
+    const task = { ...item, date: item.date || "" };
+    const endDate = typeof task.endDate === "string" && task.endDate ? task.endDate : task.date;
+    if (task.date && !/^\d{4}-\d{2}-\d{2}$/.test(task.date)) throw new Error("Há uma data de início inválida em uma tarefa da cópia.");
+    if (endDate && (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || !task.date || endDate < task.date)) {
+      throw new Error("Há uma data de fim inválida em uma tarefa da cópia.");
+    }
+    if (task.time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.time)) throw new Error("Há um horário inválido em uma tarefa da cópia.");
+    if (task.endTime && (!task.time || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.endTime))) {
+      throw new Error("Há um horário de fim inválido em uma tarefa da cópia.");
+    }
+    if (task.endTime && task.time && task.endTime <= task.time && task.date && endDate <= task.date && !task.recurrence) {
+      throw new Error("O horário de fim de uma tarefa precisa ser posterior ao início.");
+    }
+    return normalizeTask({ ...task, endDate });
+  });
+  const appointments = (parsed.appointments ?? []).map((item) => {
+    if (!item || typeof item !== "object" || typeof item.id !== "string" || !item.id
+      || typeof item.title !== "string" || !item.title
+      || typeof item.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.date)) {
+      throw new Error("Há um compromisso inválido na cópia.");
+    }
+    const time = typeof item.time === "string" ? item.time : "";
+    const endTime = typeof item.endTime === "string" ? item.endTime : "";
+    if ((time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
+      || (endTime && (!time || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime) || endTime <= time))) {
+      throw new Error("Há um horário inválido em um compromisso da cópia.");
+    }
+    return {
+      id: item.id,
+      title: capitalizeTaskTitle(item.title),
+      description: typeof item.description === "string" ? item.description : "",
+      date: item.date,
+      time,
+      endTime,
+    };
   });
   return {
-    tasks: validItems("tasks", ["id", "title"]).map((item) => {
-      const { duration, ...task } = item;
-      const endDate = typeof task.endDate === "string" && task.endDate ? task.endDate : task.date || "";
-      const endTime = typeof task.endTime === "string" ? task.endTime : "";
-      if (task.date && !/^\d{4}-\d{2}-\d{2}$/.test(task.date)) {
-        throw new Error("Há uma data de início inválida em uma tarefa da cópia.");
-      }
-      if (endDate && (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || !task.date || endDate < task.date)) {
-        throw new Error("Há uma data de fim inválida em uma tarefa da cópia.");
-      }
-      if (task.time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(task.time)) {
-        throw new Error("Há um horário de início inválido em uma tarefa da cópia.");
-      }
-      if (endTime && (!task.time || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(endTime)
-        || (endTime <= task.time && task.date && endDate <= task.date && !task.recurrence))) {
-        throw new Error("Há um horário de fim inválido em uma tarefa da cópia.");
-      }
-      return normalizeTask({ ...task, date: task.date || "", endDate, time: task.time || "", endTime });
-    }),
+    tasks,
+    appointments,
     habits: validItems("habits", ["id", "title"]).map((item) => ({
       ...item,
       title: capitalizeTaskTitle(item.title),
@@ -1889,25 +2359,39 @@ function normalizeImportedData(parsed) {
       days: Array.isArray(item.days) ? item.days.filter((day) => typeof day === "string") : [],
     })),
     transactions,
+    accounts,
     financeCategories: normalizeFinanceCategories(parsed.financeCategories, transactions),
     goals: validItems("goals", ["id", "title"]).map((item) => {
       const current = Number(item.current);
       const target = Number(item.target);
-      if (!Number.isFinite(current) || !Number.isFinite(target) || current < 0 || target <= 0) throw new Error("Há uma meta inválida na cópia.");
+      if (!Number.isFinite(current) || !Number.isFinite(target) || current < 0 || target <= 0) {
+        throw new Error("Há uma meta inválida na cópia.");
+      }
+      if (item.deadline && (typeof item.deadline !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.deadline))) {
+        throw new Error("Há uma data inválida em uma meta da cópia.");
+      }
       return { ...item, current, target, deadline: item.deadline || "" };
     }),
-    entries: validItems("entries", ["id", "content"]).map((item) => ({ ...item, date: item.date || TODAY, mood: item.mood || "🙂" })),
+    entries: validItems("entries", ["id", "content"]).map((item) => ({
+      ...item,
+      date: item.date || TODAY,
+      mood: item.mood || "🙂",
+    })).map((entry) => {
+      if (typeof entry.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) {
+        throw new Error("Há uma data inválida em uma anotação da cópia.");
+      }
+      return entry;
+    }),
     theme: parsed.theme === "dark" ? "dark" : "light",
   };
 }
 
 async function importData(file) {
   try {
-    const parsed = JSON.parse(await file.text());
-    pendingImportData = normalizeImportedData(parsed);
+    pendingImportData = normalizeImportedData(JSON.parse(await file.text()));
     showConfirmModal({
       title: "Restaurar cópia de segurança?",
-      message: "A cópia vai substituir os dados atuais neste aparelho. Deseja continuar?",
+      message: "A cópia vai substituir os dados atuais da sua conta. Deseja continuar?",
       confirmLabel: "Restaurar cópia",
       action: "confirm-import",
       destructive: false,
@@ -1920,7 +2404,39 @@ async function importData(file) {
   }
 }
 
+async function restoreImportedData() {
+  const imported = pendingImportData;
+  pendingImportData = null;
+  if (!imported) {
+    closeConfirmModal();
+    notify("A cópia não está mais disponível para restauração.");
+    return;
+  }
+  const previousState = state;
+  state = imported;
+  const saved = persist();
+  closeConfirmModal();
+  if (!saved) {
+    state = previousState;
+    render();
+    return;
+  }
+  publishThemePreference();
+  render();
+  try {
+    await stateRepository.flush();
+    notify("Cópia de segurança restaurada e sincronizada.");
+  } catch (error) {
+    console.error("A cópia foi carregada, mas não foi sincronizada:", error);
+    notify("A cópia foi carregada, mas ainda não foi sincronizada. Confira sua conexão e o status de sincronização.");
+  }
+}
+
 document.addEventListener("click", (event) => {
+  const calendarCreateMenu = document.querySelector(".calendar-create-menu");
+  if (calendarCreateMenu && !calendarCreateMenu.contains(event.target)) {
+    setCalendarCreateMenuOpen(false);
+  }
   const target = event.target.closest("button, [data-nav]");
   if (!target) return;
   if (target.dataset.nav) {
@@ -1958,13 +2474,49 @@ document.addEventListener("click", (event) => {
     }
     return;
   }
+  if (action === "toggle-calendar-create") {
+    setCalendarCreateMenuOpen(target.getAttribute("aria-expanded") !== "true");
+    return;
+  }
+  if (target.closest(".calendar-create-menu") && (action === "add-task" || action === "add-appointment")) {
+    setCalendarCreateMenuOpen(false);
+  }
   if (action === "menu") document.body.classList.toggle("menu-open");
   else if (action === "close-menu") document.body.classList.remove("menu-open");
-  else if (action === "close-modal") document.querySelector("#modal").close();
+  else if (action === "close-modal") {
+    pendingRecurringSchedule = null;
+    pendingPlannerSchedule = null;
+    document.querySelector("#modal").close();
+  }
+  else if (action === "recurring-schedule-scope") applyRecurringScheduleScope(target.dataset.scope);
+  else if (action === "confirm-planner-schedule") confirmPlannerSchedule();
   else if (action === "close-confirm-modal") closeConfirmModal();
-  else if (action === "add-task" || action === "edit-task" || action === "add-habit" || action === "add-finance" || action === "add-goal" || action === "edit-entry") openModalFor(action, id);
+  else if (action === "add-task" || action === "edit-task" || action === "add-appointment" || action === "edit-appointment" || action === "add-habit" || action === "add-finance" || action === "add-goal" || action === "edit-entry") openModalFor(action, id);
   else if (action === "add-finance-category") openModalFor(action, id, { type: target.dataset.type });
+  else if (action === "add-finance-account" || action === "edit-finance-account") openModalFor(action, id);
   else if (action === "add-planner-task") openModalFor(action, id, { date: target.dataset.date ?? "", time: target.dataset.time ?? "" });
+  else if (action === "delete-appointment") {
+    const appointment = state.appointments.find((item) => item.id === id);
+    if (appointment) {
+      showConfirmModal({
+        title: "Excluir compromisso?",
+        message: `Deseja excluir “${appointment.title}”? Essa ação não poderá ser desfeita.`,
+        confirmLabel: "Excluir compromisso",
+        action: "confirm-delete-appointment",
+        id,
+      });
+    }
+  } else if (action === "confirm-delete-appointment") {
+    if (state.appointments.some((item) => item.id === id)) {
+      state.appointments = state.appointments.filter((item) => item.id !== id);
+      const saved = persist();
+      closeConfirmModal();
+      const modal = document.querySelector("#modal");
+      if (modal.open) modal.close();
+      render();
+      if (saved) notify("Compromisso excluído.");
+    }
+  }
   else if (action === "toggle-task") toggleTask(id);
   else if (action === "toggle-habit") toggleHabit(id);
   else if (action === "delete-task") {
@@ -2039,6 +2591,25 @@ document.addEventListener("click", (event) => {
       render();
       if (saved) notify(occurrence ? "Ocorrência excluída." : "Movimentação excluída.");
     }
+  } else if (action === "delete-finance-account") {
+    const account = getFinanceAccount(id);
+    if (account) showDeleteFinanceAccountPrompt(account);
+  } else if (action === "confirm-delete-finance-account") {
+    const account = getFinanceAccount(id);
+    const transferAccountId = document.querySelector("#finance-account-transfer")?.value;
+    if (!account || !getFinanceAccount(transferAccountId) || transferAccountId === id) {
+      notify("Selecione uma conta de destino válida.");
+      return;
+    }
+    state.transactions = state.transactions.map((transaction) => transaction.accountId === id
+      ? { ...transaction, accountId: transferAccountId }
+      : transaction);
+    state.accounts = state.accounts.filter((item) => item.id !== id);
+    if (financeAccountId === id) financeAccountId = "all";
+    const saved = persist();
+    closeConfirmModal();
+    render();
+    if (saved) notify("Conta excluída e lançamentos transferidos.");
   } else if (action === "delete-finance-category") {
     const { type, category } = target.dataset;
     const inUse = state.transactions.some((item) => item.type === type && item.category?.toLocaleLowerCase("pt-BR") === category?.toLocaleLowerCase("pt-BR"));
@@ -2127,7 +2698,8 @@ document.addEventListener("click", (event) => {
     persist(); render();
   } else if (action === "theme") {
     state.theme = state.theme === "dark" ? "light" : "dark";
-    persist(); render();
+    if (persist()) publishThemePreference();
+    render();
   } else if (action === "planner-today") {
     plannerDate = TODAY; render();
   } else if (action === "finance-year") {
@@ -2156,37 +2728,34 @@ document.addEventListener("click", (event) => {
       plannerDate = addDays(plannerDate, direction * (plannerView === "week" ? 7 : 1));
     }
     render();
-  } else if (action === "export") exportData();
-  else if (action === "import") document.querySelector("#import-file").click();
-  else if (action === "reset") {
+  } else if (action === "reset") {
     showConfirmModal({
       title: "Apagar todos os dados?",
-      message: "Deseja apagar tarefas, hábitos, finanças, metas e diário deste aparelho? Essa ação não pode ser desfeita.",
+      message: "Deseja apagar todos os registros salvos na sua conta? Essa ação não pode ser desfeita.",
       confirmLabel: "Apagar todos os dados",
       action: "confirm-reset",
     });
   } else if (action === "confirm-reset") {
-    state = { tasks: [], habits: [], transactions: [], financeCategories: { income: [], expense: [] }, goals: [], entries: [], theme: state.theme };
+    state = { tasks: [], appointments: [], habits: [], transactions: [], accounts: [{ id: "account-default", name: "Conta Principal", bank: "", type: FINANCE_ACCOUNT_TYPES[0] }], financeCategories: { income: [], expense: [] }, goals: [], entries: [], theme: state.theme };
     const saved = persist();
     closeConfirmModal();
     render();
-    if (saved) notify("Seus dados foram apagados deste aparelho.");
+    if (saved) notify("Seus dados foram apagados da sua conta.");
+  } else if (action === "export") {
+    exportData();
+  } else if (action === "import") {
+    document.querySelector("#import-file").click();
   } else if (action === "confirm-import") {
-    const imported = pendingImportData;
-    closeConfirmModal();
-    if (!imported) {
-      notify("A cópia não está mais disponível para restauração.");
-      return;
-    }
-    state = imported;
-    if (!persist()) { render(); return; }
-    render();
-    notify("Cópia de segurança restaurada.");
+    void restoreImportedData();
   }
 });
 
-document.querySelector("#confirm-modal").addEventListener("close", () => {
-  pendingImportData = null;
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  const trigger = document.querySelector(".calendar-create-trigger[aria-expanded=\"true\"]");
+  if (!trigger) return;
+  setCalendarCreateMenuOpen(false);
+  trigger.focus();
 });
 
 document.addEventListener("submit", (event) => {
@@ -2214,25 +2783,48 @@ document.addEventListener("input", (event) => {
   replacement.setSelectionRange(start, start);
 });
 
+document.addEventListener("change", (event) => {
+  if (!event.target.matches("[data-finance-account-filter]")) return;
+  financeAccountId = state.accounts.some((account) => account.id === event.target.value) ? event.target.value : "all";
+  render();
+});
+
 document.querySelector("#modal").addEventListener("click", (event) => {
-  if (event.target === event.currentTarget) event.currentTarget.close();
+  if (event.target === event.currentTarget && !pendingRecurringSchedule && !pendingPlannerSchedule) event.currentTarget.close();
+});
+document.querySelector("#modal").addEventListener("close", () => {
+  pendingRecurringSchedule = null;
+  pendingPlannerSchedule = null;
+});
+document.querySelector("#confirm-modal").addEventListener("close", () => {
+  pendingImportData = null;
 });
 document.querySelector("#mobile-overlay").addEventListener("click", () => document.body.classList.remove("menu-open"));
 document.querySelector("#import-file").addEventListener("change", (event) => {
   const file = event.target.files?.[0];
-  if (file) importData(file);
+  if (file) void importData(file);
 });
-window.addEventListener("storage", (event) => {
-  if (event.key !== stateRepository.key) return;
-  loadState();
-  render();
-  notify("Dados atualizados em outra aba.");
-});
-
-export function startApp(repository) {
+export function startApp(repository, fallbackTheme = "light") {
   stateRepository = repository;
-  loadState();
+  state = createInitialState(fallbackTheme);
+  activeSection = "inicio";
+  financeAccountId = "all";
+  taskSearch = "";
+  selectedMood = "🙂";
+  loadState(fallbackTheme);
+  if (!repository.hasThemePreference) persist();
+  publishThemePreference();
   hydrateIcons();
   render();
-  window.setInterval(updatePlannerCurrentTimeIndicator, 15000);
+  if (!plannerIndicatorInterval) {
+    plannerIndicatorInterval = window.setInterval(updatePlannerCurrentTimeIndicator, 15000);
+  }
+}
+
+export function stopApp() {
+  stateRepository?.deactivate?.();
+  stateRepository = null;
+  state = createInitialState();
+  document.querySelector("#page-content").replaceChildren();
+  document.body.classList.remove("dark");
 }

@@ -48,6 +48,9 @@ export function normalizeRecurrence(recurrence, startDate = "") {
   return {
     frequency: recurrence.frequency,
     weekdays: recurrence.frequency === "weekly" ? weekdays : [],
+    durationDays: Number.isInteger(recurrence.durationDays) && recurrence.durationDays >= 0 && recurrence.durationDays <= 366
+      ? recurrence.durationDays
+      : 0,
   };
 }
 
@@ -78,6 +81,42 @@ function recurrenceIndexAtOrAfter(startDate, frequency, targetDate) {
   return monthsApart;
 }
 
+export function getTaskOccurrence(task, occurrenceDate) {
+  const override = task.scheduleOverrides?.[occurrenceDate] ?? {};
+  const hasOverride = (field) => Object.prototype.hasOwnProperty.call(override, field);
+  const date = hasOverride("date") ? override.date : occurrenceDate;
+  const time = hasOverride("time") ? override.time : task.time;
+  const endTime = hasOverride("endTime") ? override.endTime : task.endTime;
+  const durationDays = task.recurrence?.durationDays ?? 0;
+  const overnight = time && endTime && endTime <= time ? 1 : 0;
+  const defaultEndDate = date ? addDays(date, Math.max(durationDays, overnight)) : "";
+  const endDate = hasOverride("endDate") ? override.endDate : defaultEndDate;
+  const done = Boolean(task.completedOccurrences?.includes(occurrenceDate));
+  return {
+    ...task,
+    id: taskOccurrenceId(task.id, occurrenceDate),
+    seriesId: task.id,
+    occurrenceDate,
+    date,
+    endDate,
+    time,
+    endTime,
+    done,
+    status: done ? "done" : task.status === "done" || task.done ? "todo" : taskStatus(task),
+  };
+}
+
+function isRecurrenceDate(task, recurrence, date) {
+  if (date < task.date || (task.endDate && date > task.endDate)) return false;
+  if (recurrence.frequency === "daily") return true;
+  if (recurrence.frequency === "weekly") {
+    const weekday = new Date(`${date}T12:00:00`).getDay() || 7;
+    return recurrence.weekdays.includes(weekday);
+  }
+  const index = recurrenceIndexAtOrAfter(task.date, "monthly", date);
+  return recurrenceDateAt(task.date, "monthly", index) === date;
+}
+
 function createTaskOccurrence(task, occurrenceDate) {
   const done = Boolean(task.completedOccurrences?.includes(occurrenceDate));
   const endDate = task.time && task.endTime && task.endTime <= task.time
@@ -103,6 +142,15 @@ export function expandTaskOccurrences(tasks, startDate, endDate, { includePastFi
     const recurrence = normalizeRecurrence(task.recurrence, task.date);
     if (!recurrence || !task.date) return;
     const recurrenceEndDate = task.endDate || "";
+    const includedDates = new Set();
+    const addOccurrence = (occurrenceDate) => {
+      if (includedDates.has(occurrenceDate)) return;
+      includedDates.add(occurrenceDate);
+      const occurrence = getTaskOccurrence(task, occurrenceDate);
+      if (occurrence.date && occurrence.date <= endDate && taskEndDate(occurrence) >= startDate) {
+        expanded.push(occurrence);
+      }
+    };
     const firstOccurrenceDate = startDate > task.date ? startDate : task.date;
     const lastOccurrenceDate = recurrenceEndDate && recurrenceEndDate < endDate ? recurrenceEndDate : endDate;
     if (includePastFinal && recurrenceEndDate && recurrenceEndDate < firstOccurrenceDate) {
@@ -114,32 +162,32 @@ export function expandTaskOccurrences(tasks, startDate, endDate, { includePastFi
           || (recurrence.frequency === "weekly" && recurrence.weekdays.includes(candidateWeekday))
           || (recurrence.frequency === "monthly" && recurrenceDateAt(task.date, "monthly", recurrenceIndexAtOrAfter(task.date, "monthly", candidate)) === candidate);
         if (matches && !task.completedOccurrences?.includes(candidate)) {
-          expanded.push(createTaskOccurrence(task, candidate));
+          addOccurrence(candidate);
           break;
         }
       }
-      return;
-    }
-    if (lastOccurrenceDate < firstOccurrenceDate) return;
-    if (recurrence.frequency === "daily") {
+    } else if (lastOccurrenceDate >= firstOccurrenceDate && recurrence.frequency === "daily") {
       let occurrenceDate = recurrenceDateAt(task.date, "daily", recurrenceIndexAtOrAfter(task.date, "daily", firstOccurrenceDate));
       while (occurrenceDate <= lastOccurrenceDate) {
-        expanded.push(createTaskOccurrence(task, occurrenceDate));
+        addOccurrence(occurrenceDate);
         occurrenceDate = addDays(occurrenceDate, 1);
       }
-    } else if (recurrence.frequency === "weekly") {
+    } else if (lastOccurrenceDate >= firstOccurrenceDate && recurrence.frequency === "weekly") {
       for (let date = firstOccurrenceDate; date <= lastOccurrenceDate; date = addDays(date, 1)) {
         const weekday = new Date(`${date}T12:00:00`).getDay() || 7;
-        if (recurrence.weekdays.includes(weekday)) expanded.push(createTaskOccurrence(task, date));
+        if (recurrence.weekdays.includes(weekday)) addOccurrence(date);
       }
-    } else {
+    } else if (lastOccurrenceDate >= firstOccurrenceDate) {
       let occurrenceDate = recurrenceDateAt(task.date, "monthly", recurrenceIndexAtOrAfter(task.date, "monthly", firstOccurrenceDate));
       while (occurrenceDate <= lastOccurrenceDate) {
-        expanded.push(createTaskOccurrence(task, occurrenceDate));
+        addOccurrence(occurrenceDate);
         const nextMonth = recurrenceDateAt(task.date, "monthly", recurrenceIndexAtOrAfter(task.date, "monthly", occurrenceDate) + 1);
         occurrenceDate = nextMonth;
       }
     }
+    Object.keys(task.scheduleOverrides ?? {}).forEach((occurrenceDate) => {
+      if (isRecurrenceDate(task, recurrence, occurrenceDate)) addOccurrence(occurrenceDate);
+    });
   });
   return expanded;
 }
@@ -173,15 +221,18 @@ export function normalizeTask(task) {
   const { duration, ...savedTask } = task;
   const status = normalizeTaskStatus(savedTask.status, savedTask.done);
   const recurrence = normalizeRecurrence(savedTask.recurrence, savedTask.date);
-  const time = typeof savedTask.time === "string" ? savedTask.time : "";
+  const time = savedTask.date && typeof savedTask.time === "string" ? savedTask.time : "";
   const hasValidStartTime = /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time);
-  const hasSavedEndTime = typeof savedTask.endTime === "string" && savedTask.endTime;
-  const endTime = hasSavedEndTime
+  const hasSavedEndTime = Boolean(savedTask.date) && typeof savedTask.endTime === "string" && savedTask.endTime;
+  const endTime = !savedTask.date
+    ? ""
+    : hasSavedEndTime
     ? savedTask.endTime
     : hasValidStartTime
       ? suggestTaskEndTime(time)
       : "";
-  const endTimeAutoSuggested = savedTask.endTimeAutoSuggested === true || (!hasSavedEndTime && hasValidStartTime);
+  const endTimeAutoSuggested = Boolean(savedTask.date)
+    && (savedTask.endTimeAutoSuggested === true || (!hasSavedEndTime && hasValidStartTime));
   const suggestedEndCrossesMidnight = !hasSavedEndTime && hasValidStartTime && endTime <= time;
   const legacyRecurrenceEndDate = typeof savedTask.recurrence?.endDate === "string"
     ? savedTask.recurrence.endDate
@@ -189,6 +240,19 @@ export function normalizeTask(task) {
   let endDate = recurrence
     ? legacyRecurrenceEndDate ?? (typeof savedTask.endDate === "string" ? savedTask.endDate : "")
     : typeof savedTask.endDate === "string" && savedTask.endDate ? savedTask.endDate : savedTask.date || "";
+  const scheduleOverrides = {};
+  if (recurrence && savedTask.scheduleOverrides && typeof savedTask.scheduleOverrides === "object"
+    && !Array.isArray(savedTask.scheduleOverrides)) {
+    Object.entries(savedTask.scheduleOverrides).forEach(([occurrenceDate, override]) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(occurrenceDate) || !override || typeof override !== "object" || Array.isArray(override)) return;
+      const normalized = {};
+      if (typeof override.date === "string" && (!override.date || /^\d{4}-\d{2}-\d{2}$/.test(override.date))) normalized.date = override.date;
+      if (typeof override.endDate === "string" && (!override.endDate || /^\d{4}-\d{2}-\d{2}$/.test(override.endDate))) normalized.endDate = override.endDate;
+      if (typeof override.time === "string" && (!override.time || /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(override.time))) normalized.time = override.time;
+      if (typeof override.endTime === "string" && (!override.endTime || /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(override.endTime))) normalized.endTime = override.endTime;
+      if (Object.keys(normalized).length) scheduleOverrides[occurrenceDate] = normalized;
+    });
+  }
   if (suggestedEndCrossesMidnight && !recurrence && savedTask.date && endDate === savedTask.date) {
     endDate = addDays(savedTask.date, 1);
   }
@@ -198,6 +262,7 @@ export function normalizeTask(task) {
     time,
     endDate,
     recurrence,
+    scheduleOverrides,
     completedOccurrences: Array.isArray(savedTask.completedOccurrences)
       ? [...new Set(savedTask.completedOccurrences.filter((date) => typeof date === "string"))]
       : [],
