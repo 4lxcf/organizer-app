@@ -870,7 +870,7 @@ function renderMonthGrid(dates) {
 function renderPlanner() {
   const dates = getPlannerDates();
   const calendarActions = `<div class="calendar-create-menu">
-    <button class="icon-button calendar-create-trigger" type="button" data-action="toggle-calendar-create" aria-label="Criar item no calendário" aria-expanded="false" aria-controls="calendar-create-dropdown">${icon("plus")}</button>
+    <button class="icon-button calendar-create-trigger" type="button" data-action="toggle-calendar-create" aria-label="Adicionar tarefa ou compromisso ao calendário" aria-haspopup="true" aria-expanded="false" aria-controls="calendar-create-dropdown">${icon("plus")}</button>
     <div class="calendar-create-dropdown" id="calendar-create-dropdown" role="group" aria-label="Escolha o que deseja criar" hidden>
       <button class="calendar-create-option" type="button" data-action="add-task"><span class="calendar-create-option-icon">${icon("check")}</span><span><strong>Tarefa</strong><small>Algo que você precisa fazer</small></span></button>
       <button class="calendar-create-option" type="button" data-action="add-appointment"><span class="calendar-create-option-icon">${icon("calendar")}</span><span><strong>Compromisso</strong><small>Um evento a que você precisa comparecer</small></span></button>
@@ -882,11 +882,11 @@ function renderPlanner() {
     ["month", "Mês"],
   ].map(([view, label]) => `<button class="planner-view-button ${plannerView === view ? "is-active" : ""}" data-action="planner-view" data-view="${view}" aria-pressed="${plannerView === view}">${label}</button>`).join("");
   return `
-    <div class="page-heading calendar-page-heading"><div><p class="eyebrow">TAREFAS E COMPROMISSOS</p><h1>Calendário</h1><p>Organize o que você precisa fazer e os eventos aos quais precisa comparecer.</p></div>${calendarActions}</div>
+    <div class="page-heading calendar-page-heading"><div><p class="eyebrow">TAREFAS E COMPROMISSOS</p><h1>Calendário</h1><p>Organize o que você precisa fazer e os eventos aos quais precisa comparecer.</p></div></div>
     <section class="panel planner-panel">
       <div class="panel-heading planner-toolbar">
         <div><p class="panel-subtitle">${plannerRangeLabel(dates)}</p></div>
-        <div class="planner-controls"><div class="planner-view-switch" role="group" aria-label="Visualização do calendário">${viewButtons}</div><div class="planner-actions"><button class="icon-button" data-action="planner-shift" data-step="-1" aria-label="Período anterior">‹</button><button class="button button-secondary" data-action="planner-today">Hoje</button><button class="icon-button" data-action="planner-shift" data-step="1" aria-label="Próximo período">›</button></div></div>
+        <div class="planner-controls"><div class="planner-view-switch" role="group" aria-label="Visualização do calendário">${viewButtons}</div><div class="planner-actions"><button class="icon-button" data-action="planner-shift" data-step="-1" aria-label="Período anterior">‹</button><button class="button button-secondary" data-action="planner-today">Hoje</button><button class="icon-button" data-action="planner-shift" data-step="1" aria-label="Próximo período">›</button>${calendarActions}</div></div>
       </div>
       <div class="calendar-legend" aria-label="Tipos de item no calendário"><span><i class="calendar-legend-task"></i>Tarefa</span><span><i class="calendar-legend-appointment"></i>Compromisso</span></div>
       ${plannerView === "month" ? renderMonthGrid(dates) : renderDayWeekGrid(dates)}
